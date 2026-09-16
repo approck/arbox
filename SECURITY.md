@@ -33,7 +33,7 @@ paths. The threat model and what's in/out of scope is documented in the
 - Anything that exposes more host IPC or hardware than the documented opt-in
   mounts: the Wayland display socket (default-on, withheld with
   `--no-mount-wayland`), `/dev/dri` render nodes under `--gpu`, sound under
-  `--voice`, USB serial under `--serial`.
+  `--audio` / `--voice`, USB serial under `--serial`.
 - Any of the opt-in ones reaching the container without its flag, the
   Wayland socket reaching it under `--no-mount-wayland`, or a `card*` node
   reaching it at all.

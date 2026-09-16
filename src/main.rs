@@ -43,10 +43,15 @@ struct Cli {
     /// Bind the host's sound hardware into the container: the
     /// PulseAudio/PipeWire socket and/or the ALSA devices under /dev/snd.
     /// Off by default; fails if the host has no audio to bind. Linux only.
-    ///
-    /// For `arbox claude` this also turns Claude Code's voice mode on for the
-    /// session (via --settings), so push-to-talk works without running /voice
-    /// first and without editing your host settings.json.
+    /// Speakers and microphone for whatever runs inside, and nothing else:
+    /// use it to develop or test apps that play or record sound.
+    #[arg(long = "audio")]
+    audio: bool,
+
+    /// --audio, plus voice mode for the agent. For `arbox claude` this turns
+    /// Claude Code's voice mode on for the session (via --settings), so
+    /// push-to-talk works without running /voice first and without editing
+    /// your host settings.json. The other verbs get only the audio binding.
     #[arg(long = "voice")]
     voice: bool,
 
@@ -456,6 +461,9 @@ fn main() -> ExitCode {
         rw,
         ro: cli.ro,
         profile: cli.profile,
+        // --voice is --audio plus the agent-side switch: the microphone is
+        // what voice mode records with.
+        audio: cli.audio || cli.voice,
         voice: cli.voice,
         serial,
         wayland: match (cli.mount_wayland, cli.no_mount_wayland) {
@@ -519,8 +527,13 @@ mod tests {
     fn options_before_verb_and_verbatim_after() {
         let cli = parse(&["--voice", "--mount-gh", "claude", "--resume", "--voice"]);
         assert!(cli.voice);
+        assert!(!cli.audio);
         assert!(cli.mount_gh);
         assert_eq!(passthrough(cli.cmd), ["--resume", "--voice"]);
+
+        let cli = parse(&["--audio", "run", "cargo", "test"]);
+        assert!(cli.audio);
+        assert!(!cli.voice);
 
         // An arbox option after the verb is NOT an arbox option any more.
         let cli = parse(&["claude", "--voice"]);
@@ -551,6 +564,7 @@ mod tests {
     fn misplaced_arbox_options_are_spotted() {
         let names = arbox_option_names();
         assert!(names.contains(&"--voice".to_string()));
+        assert!(names.contains(&"--audio".to_string()));
         assert!(names.contains(&"--mount-gh".to_string()));
         assert!(!names.contains(&"--help".to_string()));
 

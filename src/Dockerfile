@@ -100,8 +100,12 @@ RUN npm install -g \
 #     backends, alsa-utils + pulseaudio-utils to inspect devices
 #     (aplay -l, pactl info) when sound misbehaves, and libasound2-plugins
 #     for the ALSA -> PulseAudio bridge so ALSA-only callers still reach the
-#     host's sound server. The devices and socket themselves are NOT in the
-#     image — they come in at runtime, only under `arbox --voice`.
+#     host's sound server. libasound2-dev + libpulse-dev are the headers
+#     audio apps build against: cpal/rodio/kira (and so Bevy), alsa-sys,
+#     libpulse-binding, PortAudio wrappers all pkg-config `alsa` or
+#     `libpulse` and fail to link without them. The devices and socket
+#     themselves are NOT in the image — they come in at runtime, only under
+#     `arbox --audio` (or `--voice`, which implies it).
 #   - GUI userspace, for Wayland windows (the host socket is mounted by
 #     default; `--no-mount-wayland` withholds it):
 #     libwayland-cursor0 + libwayland-egl1 complete the winit runtime closure
@@ -139,6 +143,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       dnsutils iputils-ping \
       wl-clipboard \
       sox libsox-fmt-all alsa-utils pulseaudio-utils libasound2-plugins \
+      libasound2-dev libpulse-dev \
       libwayland-cursor0 libwayland-egl1 libdecor-0-0 \
       libegl1 libgles2 libgl1 libgl1-mesa-dri \
       libvulkan1 mesa-vulkan-drivers \
@@ -155,10 +160,10 @@ RUN ln -s /usr/bin/fdfind /usr/local/bin/fd \
  && ln -s /usr/bin/batcat /usr/local/bin/bat
 
 # Route ALSA's "default" device through PulseAudio, so callers that only speak
-# ALSA (aplay/arecord, chromium) reach the sound-server socket `arbox --voice`
+# ALSA (aplay/arecord, chromium) reach the sound-server socket `arbox --audio`
 # mounts — the common case, since that socket needs no /dev/snd passthrough at
 # all. `fallback "sysdefault"` is what makes this safe to bake in
-# unconditionally: with no socket mounted (or `--voice` passing only /dev/snd)
+# unconditionally: with no socket mounted (or `--audio` passing only /dev/snd)
 # the pulse connection fails and ALSA drops straight back to the real hardware,
 # rather than the config turning a hardware-only box mute.
 RUN install -d /etc/alsa/conf.d \

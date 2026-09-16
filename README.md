@@ -96,14 +96,15 @@ or a process that you intentionally gave access to your mounted credentials.
   because a render node exposes the DRM driver's ioctl surface (a kernel
   escape route if the driver has a bug) and GPU memory that other processes'
   data can leak through. See [GPU](#gpu---gpu).
-- **Audio is NOT bound unless you pass `--voice`.** With the flag, the
-  container gets the host's PulseAudio/PipeWire socket and/or the ALSA
-  devices under `/dev/snd` — that is a live microphone and speakers for
-  whatever runs inside, so it stays opt-in and per-invocation. Passing
+- **Audio is NOT bound unless you pass `--audio` or `--voice`.** With either
+  flag, the container gets the host's PulseAudio/PipeWire socket and/or the
+  ALSA devices under `/dev/snd` — that is a live microphone and speakers for
+  whatever runs inside, so it stays opt-in and per-invocation. `--voice` is
+  `--audio` plus the agent's voice-mode switch. Passing
   `/dev/snd` also adds the device nodes' owning group (usually `audio`) as a
   supplementary group inside the container, which grants that access even if
   your host user isn't in that group. See
-  [Audio](#audio---voice).
+  [Audio](#audio---audio---voice).
 - **Your Cloudflare login reaches the container only under `arbox wrangler`.**
   That verb runs the image's wrangler against your account, so it mounts
   wrangler's global config dir read-write; every other verb leaves it out of
@@ -344,27 +345,31 @@ state mounts:
   (the mounts above list every agent's state — one launch mounts a subset.)
 ```
 
-### Audio (`--voice`)
+### Audio (`--audio`, `--voice`)
 
-No sound reaches the container by default. Pass `--voice` (before any launch
-verb) to bind the host's audio hardware in — needed for microphone input, for
-TTS playback, and for media tests:
+No sound reaches the container by default. Two flags (before any launch verb)
+bind the host's audio hardware in:
+
+- `--audio` binds the speakers and microphone and nothing else. Use it to
+  develop or test an app that plays or records sound, or for media tests.
+- `--voice` is `--audio` plus the agent's voice mode. On `arbox claude` it
+  also switches Claude Code's voice mode on for that session; on every other
+  verb it is the same as `--audio`.
 
 ```bash
-arbox --voice claude          # voice mode already on; hold space to talk
-arbox --voice bash            # then: rec /tmp/t.wav trim 0 3 && play /tmp/t.wav
-arbox --voice run pactl info
+arbox --audio run cargo run           # a cpal/rodio/Bevy app plays on the host speakers
+arbox --audio bash                    # then: rec /tmp/t.wav trim 0 3 && play /tmp/t.wav
+arbox --audio run pactl info
+arbox --voice claude                  # voice mode already on; hold space to talk
 ```
 
-On `arbox claude` the flag also switches Claude Code's voice mode on for that
-session, so push-to-talk works immediately without running `/voice` first.
 Claude Code has no voice CLI flag — voice is a setting (`voice.enabled`) that
 `/voice` writes into `~/.claude/settings.json`, and that file is mounted from
 the host, so toggling it inside the box would flip voice on for your host's
-claude too. arbox instead passes `--settings '{"voice":{"enabled":true}}'`,
+claude too. `--voice` instead passes `--settings '{"voice":{"enabled":true}}'`,
 which layers onto the effective settings for that run only and leaves your
-`voice.mode` (hold vs tap) preference alone. The other agents get the audio
-devices but no equivalent switch.
+`voice.mode` (hold vs tap) preference alone. That is the whole difference
+between the two flags; the audio binding below is identical.
 
 arbox binds whichever of these the host actually has:
 
@@ -374,20 +379,25 @@ arbox binds whichever of these the host actually has:
 | ALSA devices `/dev/snd`                             | `--device /dev/snd`, plus `--group-add` for the group owning those nodes — `--user UID:GID` drops the host user's supplementary groups, so without it the mode-0660 device nodes stay unopenable. |
 
 The socket route is the normal one on a desktop session and needs no device
-access at all. `--voice` fails immediately (before any image build) when the
+access at all. `--audio` fails immediately (before any image build) when the
 host has neither — a headless box, a session with no sound server running, or
 a nested container without `/dev/snd`. `arbox status` reports what it can see:
 
 ```
-audio:   sound server socket /run/user/1000/pulse/native (bound only with --voice)
+audio:   sound server socket /run/user/1000/pulse/native (bound only with --audio or --voice)
 ```
 
 The image ships the userspace side: `sox` (its `rec`/`play` front-ends are
 what `/voice` records with), `alsa-utils` and `pulseaudio-utils` for poking at
-devices, and an ALSA config that routes the default PCM through PulseAudio
-with a fallback to real hardware, so ALSA-only callers work in either mode.
+devices, an ALSA config that routes the default PCM through PulseAudio with a
+fallback to real hardware, so ALSA-only callers work in either mode, and the
+ALSA and PulseAudio headers (`libasound2-dev`, `libpulse-dev`) so audio apps
+build inside the box — `cpal`, `rodio`, `kira`, Bevy's audio, `alsa-sys`, and
+`libpulse-binding` all need them at link time. Apps that talk to PipeWire
+natively (bypassing its PulseAudio compatibility socket) are not covered: the
+`pipewire-0` socket is not bound and `libpipewire` is not in the image.
 
-`--voice` is Linux-only. It errors out immediately on both Windows and macOS,
+`--audio` and `--voice` are Linux-only. Both error out immediately on Windows and macOS,
 since Docker Desktop has no way to hand host sound devices to a Linux
 container on either platform.
 
@@ -919,8 +929,8 @@ Files created inside the container will appear to be owned by UID/GID 1000 in th
    `--no-mount-wayland` (see
    [Wayland windows](#wayland-windows---mount-wayland)), `--gpu` adds
    `--device` for each `/dev/dri` render node (see [GPU](#gpu---gpu)),
-   `--voice` adds the sound-server socket and/or `--device /dev/snd` (see
-   [Audio](#audio---voice)), and `--serial` adds `--device` for each USB
+   `--audio` / `--voice` adds the sound-server socket and/or `--device
+   /dev/snd` (see [Audio](#audio---audio---voice)), and `--serial` adds `--device` for each USB
    serial node (see [USB serial](#usb-serial---serial)).
 
 ## Customization

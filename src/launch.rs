@@ -633,7 +633,7 @@ pub fn tool_summaries(host: &HostContext, sel: &Selection) -> Vec<(&'static str,
 
 /// Per-invocation launch options shared by every verb: the user's extra
 /// bind-mount paths, the optional `--profile` name, the per-tool mount
-/// overrides, the `--voice` / `--serial` / `--gpu` opt-ins, and the
+/// overrides, the `--audio` / `--voice` / `--serial` / `--gpu` opt-ins, and the
 /// `--mount-wayland` / `--no-mount-wayland` override of the display default.
 /// Bundled so adding a cross-cutting knob doesn't ripple through every verb
 /// function's signature.
@@ -642,7 +642,12 @@ pub struct Opts {
     pub rw: Vec<PathBuf>,
     pub ro: Vec<PathBuf>,
     pub profile: Option<String>,
-    /// Bind the host's sound hardware into the container (`--voice`).
+    /// Bind the host's sound hardware into the container (`--audio`, or
+    /// `--voice`, which implies it).
+    pub audio: bool,
+    /// Switch the agent's voice mode on for the session (`--voice`). Only
+    /// claude has such a switch; `main` sets `audio` alongside this, since
+    /// voice mode is useless without the microphone.
     pub voice: bool,
     /// `--mount-<name>` / `--no-mount-<name>` overrides, applied on top of
     /// whatever the verb mounts by default.
@@ -858,9 +863,9 @@ pub fn run_argv(argv: Vec<String>, opts: Opts) -> Result<ExitCode> {
 fn run(host: HostContext, argv: Vec<String>, opts: Opts, sel: &Selection) -> Result<ExitCode> {
     ensure_docker_installed()?;
     host::require_supported_distro(&host)?;
-    // Resolved before the image build so a bad `--voice` fails in a second
+    // Resolved before the image build so a bad `--audio` fails in a second
     // rather than after a multi-minute bootstrap.
-    let audio = opts.voice.then(|| require_audio(&host)).transpose()?;
+    let audio = opts.audio.then(|| require_audio(&host)).transpose()?;
     let serial = opts.serial.as_ref().map(require_serial).transpose()?;
     let wayland = match opts.wayland {
         Some(true) => Some(require_wayland(&host)?),
@@ -1884,11 +1889,12 @@ fn require_gpu(host: &HostContext) -> Result<GpuAccess> {
     Ok(gpu)
 }
 
-/// The host sound plumbing `--voice` hands to the container. Nothing here is
-/// bound without the flag: audio is opt-in because it widens the sandbox from
-/// "files you named" to "the machine's microphone and speakers", which is a
-/// real capability to give an agent (claude's `/voice`, TTS playback,
-/// Playwright media tests) and a real thing to withhold by default.
+/// The host sound plumbing `--audio` (and so `--voice`) hands to the
+/// container. Nothing here is bound without a flag: audio is opt-in because
+/// it widens the sandbox from "files you named" to "the machine's microphone
+/// and speakers", which is a real capability to give an agent (claude's
+/// `/voice`, TTS playback, Playwright media tests, an app under development
+/// that plays sound) and a real thing to withhold by default.
 ///
 /// Two independent paths, either or both of which may be present:
 ///   - the PulseAudio/PipeWire native socket, which is how a desktop session
@@ -1910,7 +1916,7 @@ pub struct AudioAccess {
     /// container even though `--device` exposed them. `Some(vec![])` is a real
     /// state — nodes owned outright by root — and still gets the passthrough:
     /// whether the devices exist and who may open them are separate questions,
-    /// and only the first one decides whether `--voice` has anything to bind.
+    /// and only the first one decides whether `--audio` has anything to bind.
     alsa: Option<Vec<u32>>,
 }
 
@@ -1958,7 +1964,7 @@ impl AudioAccess {
         if parts.is_empty() {
             "none detected on host".to_string()
         } else {
-            format!("{} (bound only with --voice)", parts.join(" + "))
+            format!("{} (bound only with --audio or --voice)", parts.join(" + "))
         }
     }
 }
@@ -1968,9 +1974,9 @@ impl AudioAccess {
 ///
 /// Linux-only by construction: on Windows and macOS, Docker Desktop's Linux
 /// VM has no path to the host's sound devices at all, so detection always
-/// reports empty there rather than reporting a socket/device `--voice` then
+/// reports empty there rather than reporting a socket/device `--audio` then
 /// can't actually use (`require_audio` and `arbox status` must agree on
-/// this, or status can promise audio `--voice` refuses).
+/// this, or status can promise audio `--audio` refuses).
 pub fn detect_audio(host: &HostContext) -> AudioAccess {
     if !cfg!(target_os = "linux") {
         return AudioAccess {
@@ -1993,7 +1999,7 @@ pub fn detect_audio(host: &HostContext) -> AudioAccess {
     }
 }
 
-/// `detect_audio`, but for the `--voice` path where finding nothing is a hard
+/// `detect_audio`, but for the `--audio` path where finding nothing is a hard
 /// error — the user asked for sound explicitly, so silently launching a mute
 /// container would just move the failure to the first `rec` invocation.
 fn require_audio(host: &HostContext) -> Result<AudioAccess> {
@@ -2001,7 +2007,7 @@ fn require_audio(host: &HostContext) -> Result<AudioAccess> {
     if audio.is_empty() {
         if cfg!(target_os = "linux") {
             bail!(
-                "--voice: no host audio found — expected a PulseAudio/PipeWire socket at \
+                "--audio/--voice: no host audio found — expected a PulseAudio/PipeWire socket at \
                  $XDG_RUNTIME_DIR/pulse/native (or a unix: address in $PULSE_SERVER) or \
                  ALSA devices at /dev/snd. A headless host, a session without a running \
                  sound server, a container without /dev/snd passed through, or a \
@@ -2009,7 +2015,7 @@ fn require_audio(host: &HostContext) -> Result<AudioAccess> {
             );
         }
         bail!(
-            "--voice is Linux-only: Docker Desktop's Linux VM has no path to the host's \
+            "--audio/--voice is Linux-only: Docker Desktop's Linux VM has no path to the host's \
              sound devices on Windows or macOS"
         );
     }
@@ -2032,7 +2038,7 @@ fn pulse_socket_path(
         // *different* server than the host user picked. A remote `tcp:` server
         // isn't carried in — arbox doesn't forward `PULSE_SERVER` for its own
         // sake, so there'd be nothing inside the container to act on it, and
-        // remote playback isn't what `--voice` is for.
+        // remote playback isn't what `--audio` is for.
         return parse_pulse_server(server.to_str()?);
     }
     let runtime = match get("XDG_RUNTIME_DIR").map(PathBuf::from) {
@@ -3112,7 +3118,7 @@ mod tests {
         assert!(both.summary().contains("/dev/snd"));
 
         // /dev/snd owned outright by root: no group to add, but the devices
-        // are there and `--voice` must still count and bind them.
+        // are there and `--audio` must still count and bind them.
         let root_owned = AudioAccess {
             pulse_socket: None,
             pulse_cookie: None,
