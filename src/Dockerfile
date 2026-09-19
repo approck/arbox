@@ -181,7 +181,7 @@ RUN install -d /etc/alsa/conf.d \
 # uv (Python package + project manager). Versioned tarball direct from
 # GitHub releases — no `curl | sh` against a moving install script. Override
 # UV_VERSION at build time to bump. Pinned checksum is a known TODO.
-ARG UV_VERSION=0.12.13
+ARG UV_VERSION=0.12.17
 RUN ARCH=$(case "${TARGETARCH}" in \
         amd64) echo x86_64-unknown-linux-gnu ;; \
         arm64) echo aarch64-unknown-linux-gnu ;; \
@@ -197,7 +197,7 @@ RUN ARCH=$(case "${TARGETARCH}" in \
 
 # deno (JS/TS runtime + script runner). Same pattern: versioned binary from
 # GitHub releases. Override DENO_VERSION at build time to bump.
-ARG DENO_VERSION=2.9.6
+ARG DENO_VERSION=2.9.7
 RUN ARCH=$(case "${TARGETARCH}" in \
         amd64) echo x86_64-unknown-linux-gnu ;; \
         arm64) echo aarch64-unknown-linux-gnu ;; \
@@ -254,7 +254,7 @@ RUN ARCH=$(case "${TARGETARCH}" in \
 # global npm package rather than through corepack: corepack downloads the
 # real package manager on first use (a network fetch at runtime, into an
 # ephemeral container cache) and is no longer distributed with Node 25+.
-ARG PNPM_VERSION=12.4.1
+ARG PNPM_VERSION=12.4.2
 RUN npm install -g "pnpm@${PNPM_VERSION}"
 
 # wrangler (Cloudflare Workers CLI). `wrangler dev` binds 8787 (worker) and
@@ -271,7 +271,7 @@ RUN npm install -g "pnpm@${PNPM_VERSION}"
 # Note also that the image has no browser and no xdg-open, so an interactive
 # login in here wants `wrangler login --device` (or `--browser false`).
 # (the Wayland socket puts a display in reach, but still no browser binary.)
-ARG WRANGLER_VERSION=4.131.1
+ARG WRANGLER_VERSION=4.135.0
 RUN npm install -g "wrangler@${WRANGLER_VERSION}"
 
 # gh (GitHub CLI). Versioned tarball from GitHub releases, same pattern as
@@ -284,7 +284,7 @@ RUN npm install -g "wrangler@${WRANGLER_VERSION}"
 # which is exactly what makes the mount persist it. With the config mounted,
 # a host ~/.gitconfig that names `gh auth git-credential` as the credential
 # helper makes `git push` over HTTPS work inside the box too.
-ARG GH_VERSION=2.100.0
+ARG GH_VERSION=2.101.0
 RUN ARCH=$(case "${TARGETARCH}" in \
         amd64) echo amd64 ;; \
         arm64) echo arm64 ;; \
