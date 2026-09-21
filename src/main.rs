@@ -191,7 +191,8 @@ enum Cmd {
     /// Run Codex CLI (approval-bypass flag injected).
     ///
     /// Passes --dangerously-bypass-approvals-and-sandbox. Everything after
-    /// `codex` is forwarded to codex verbatim.
+    /// `codex` is forwarded to codex verbatim. Interactive Wayland sessions
+    /// use a private tmux wrapper for Ctrl+V text and image paste.
     #[command(disable_help_flag = true)]
     Codex {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]

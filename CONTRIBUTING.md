@@ -34,6 +34,7 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --release
+python3 -B -m unittest discover -s tests -p 'test_*.py'
 ```
 
 ## Style

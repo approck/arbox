@@ -696,8 +696,8 @@ pub fn validate_profile_name(name: &str) -> Result<()> {
 
 /// Shared skeleton for every agent verb: detect the host, demand a git
 /// workspace, pre-create the agent's state paths, then run the agent's
-/// binary (same name as the verb) with `injected` flags ahead of the user's
-/// trailing args.
+/// binary with `injected` flags ahead of the user's trailing args. Codex
+/// goes through its clipboard wrapper, which selects tmux or direct exec.
 fn run_agent(
     agent: &'static str,
     injected: &[&str],
@@ -710,10 +710,34 @@ fn run_agent(
     // asked for with --mount-<name>.
     let sel = select(&[agent], &[], &opts.mounts);
     ensure_state(&host, &sel, opts.profile.as_deref())?;
-    let mut argv = vec![agent.to_string()];
+    // Docker's -t depends on stdin alone; check host stdout before a pipe
+    // becomes a container TTY and the wrapper mistakes it for a terminal.
+    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    run(
+        host,
+        agent_argv(agent, injected, extra, interactive),
+        opts,
+        &sel,
+    )
+}
+
+fn agent_argv(
+    agent: &str,
+    injected: &[&str],
+    extra: Vec<String>,
+    interactive: bool,
+) -> Vec<String> {
+    let mut argv = if agent == "codex" && interactive {
+        vec![
+            "python3".to_string(),
+            "/usr/local/libexec/arbox-codex.py".to_string(),
+        ]
+    } else {
+        vec![agent.to_string()]
+    };
     argv.extend(injected.iter().map(|f| f.to_string()));
     argv.extend(extra);
-    run(host, argv, opts, &sel)
+    argv
 }
 
 /// Claude Code has no `--voice` flag: voice mode is a *setting*
@@ -2425,6 +2449,48 @@ mod tests {
             agents: agent_names(),
             tools: Vec::new(),
         }
+    }
+
+    #[test]
+    fn codex_command_uses_wrapper_and_preserves_arguments() {
+        assert_eq!(
+            agent_argv(
+                "codex",
+                &["--dangerously-bypass-approvals-and-sandbox"],
+                vec![
+                    "resume".into(),
+                    "--last".into(),
+                    "a prompt with spaces and $(literal text)".into(),
+                ],
+                true,
+            ),
+            vec![
+                "python3",
+                "/usr/local/libexec/arbox-codex.py",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "resume",
+                "--last",
+                "a prompt with spaces and $(literal text)",
+            ]
+        );
+        assert_eq!(
+            agent_argv("claude", &["--dangerously-skip-permissions"], vec![], true),
+            vec!["claude", "--dangerously-skip-permissions"]
+        );
+        assert_eq!(
+            agent_argv(
+                "codex",
+                &["--dangerously-bypass-approvals-and-sandbox"],
+                vec!["exec".into(), "--json".into()],
+                false,
+            ),
+            vec![
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "exec",
+                "--json",
+            ]
+        );
     }
 
     #[test]

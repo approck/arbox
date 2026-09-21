@@ -1,9 +1,9 @@
 use anyhow::{bail, Context, Result};
-use std::hash::{DefaultHasher, Hasher};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::dockerfile::DOCKERFILE;
+use crate::dockerfile::BUILD_FILES;
 use crate::host::{self, HostContext};
 
 /// How aggressively `docker build` should bypass its layer cache.
@@ -23,15 +23,19 @@ enum BuildMode {
     Full,
 }
 
-/// 8-hex-char fingerprint of the embedded Dockerfile bytes. Mixed into the
-/// image tag so that editing the Dockerfile (different package list, bumped
-/// version pin, etc.) automatically invalidates the cached image and the
-/// next launch verb rebuilds. SipHash-1-3 with a fixed key is plenty for a
+/// 8-hex-char fingerprint of the embedded build inputs. Mixed into the
+/// image tag so that editing the Dockerfile or Codex wrapper automatically
+/// invalidates the cached image so the next launch verb rebuilds.
+/// SipHash-1-3 with a fixed key is plenty for a
 /// "did the bytes change" check.
 fn dockerfile_hash() -> String {
+    build_files_hash(&BUILD_FILES)
+}
+
+fn build_files_hash(files: &[(&str, &str)]) -> String {
     let mut h = DefaultHasher::new();
-    h.write(DOCKERFILE.as_bytes());
-    format!("{:08x}", h.finish() as u32)
+    files.hash(&mut h);
+    format!("{:08x}", h.finish() & 0xffff_ffff)
 }
 
 /// Tag prefix shared by every arbox image for the current host (platform +
@@ -57,7 +61,7 @@ pub fn tag_prefix(host: &HostContext) -> String {
 
 /// `arbox:<plat>-<distro_codename>-uid<uid>-<dockerfile_hash>`. Two users on
 /// the same machine, two machines on different Ubuntu releases, two host
-/// platforms, or two builds of different Dockerfiles all get distinct tags.
+/// platforms, or builds with different embedded inputs all get distinct tags.
 pub fn tag(host: &HostContext) -> String {
     format!("{}{}", tag_prefix(host), dockerfile_hash())
 }
@@ -120,8 +124,10 @@ fn refresh_token() -> u64 {
 fn build_with_args(host: &HostContext, t: &str, mode: BuildMode) -> Result<()> {
     let dir = tempfile::tempdir().context("creating build context tempdir")?;
     let dockerfile_path = dir.path().join("Dockerfile");
-    std::fs::write(&dockerfile_path, DOCKERFILE)
-        .with_context(|| format!("writing {}", dockerfile_path.display()))?;
+    for (name, contents) in BUILD_FILES {
+        let path = dir.path().join(name);
+        std::fs::write(&path, contents).with_context(|| format!("writing {}", path.display()))?;
+    }
 
     let home_str = crate::path::to_container(&host.home)?;
 
@@ -329,4 +335,22 @@ pub fn print_status(profile: Option<&str>, mounts: &crate::launch::MountOverride
         crate::launch::detect_gpu(&nvidia).summary(&nvidia)
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod build_input_tests {
+    use super::*;
+
+    #[test]
+    fn image_fingerprint_changes_with_either_embedded_file() {
+        let original = dockerfile_hash();
+        let mut changed = BUILD_FILES;
+        changed[1].1 = "modified Codex wrapper";
+        assert_ne!(original, build_files_hash(&changed));
+
+        let mut changed = BUILD_FILES;
+        changed[0].1 = "modified Dockerfile";
+        assert_ne!(original, build_files_hash(&changed));
+        assert_eq!(original.len(), 8);
+    }
 }

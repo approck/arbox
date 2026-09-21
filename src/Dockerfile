@@ -468,6 +468,12 @@ ENV DISABLE_INSTALLATION_CHECKS=1
 # the user's mounted config.
 ENV OPENCODE_DISABLE_AUTOUPDATE=true
 
+# Codex's native Wayland clipboard backend needs data-control protocols that
+# GNOME does not expose. The wrapper uses the existing tmux + wl-paste tools
+# for interactive image/text paste. Keep this below the agent installs so
+# wrapper-only edits reuse all downloaded tools and agents.
+COPY codex-wayland.py /usr/local/libexec/arbox-codex.py
+
 USER ${HOST_USER}
 WORKDIR ${HOST_HOME}
 CMD ["/bin/bash", "-l"]

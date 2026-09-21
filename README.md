@@ -78,8 +78,8 @@ or a process that you intentionally gave access to your mounted credentials.
   runs.
 - **The host Wayland display socket is mounted by default** when the host
   has a Wayland session — enough for anything inside to open windows on your
-  desktop and to read the clipboard (which is what claude's image paste
-  uses). `--no-mount-wayland` withholds it. Only the socket file is mounted,
+  desktop and to read the clipboard (used by Claude's image paste and the
+  Codex Ctrl+V wrapper). `--no-mount-wayland` withholds it. Only the socket file is mounted,
   not the full `$XDG_RUNTIME_DIR`, and the X11 socket is never mounted: X11
   has no client isolation, whereas a Wayland client sees only its own
   windows, which is what makes a default-on display tolerable. See
@@ -210,8 +210,8 @@ development packages plus uv, deno, Node 22, bun, pnpm, wrangler, Playwright
 with chromium + firefox baked in (~700 MB just for the browsers), and all five
 coding agents (claude, codex, opencode, agy, grok). Subsequent launches reuse the per-host
 image tag, which is `arbox:<ubuntu-codename>-uid<uid>-<dockerfile-hash>`.
-The Dockerfile-content hash is the trailing 8 hex chars; editing the
-embedded Dockerfile changes the hash, which makes the next launch verb
+The build-content hash is the trailing 8 hex chars; editing the embedded
+Dockerfile or Codex clipboard wrapper changes the hash, which makes the next launch verb
 notice the missing tag and rebuild automatically. `arbox clean` wipes every
 image with your host's prefix, including stale ones from earlier Dockerfile
 revisions.
@@ -225,7 +225,7 @@ clear message.
 | Command                         | Description |
 |---------------------------------|-------------|
 | `arbox [OPTIONS] claude ARGS...` | Run Claude Code with `--dangerously-skip-permissions`. Binary baked into image; `~/.claude` + `~/.claude.json` mount from the host, and no other agent's state does. With `--voice`, starts with voice mode already enabled. |
-| `arbox [OPTIONS] codex ARGS...` | Run Codex CLI with `--dangerously-bypass-approvals-and-sandbox`. Binary baked into image; `~/.codex` mounts from the host, and no other agent's state does. |
+| `arbox [OPTIONS] codex ARGS...` | Run Codex CLI with `--dangerously-bypass-approvals-and-sandbox`. Interactive Wayland sessions use a private tmux wrapper for Ctrl+V text and image paste. Binary baked into image; `~/.codex` mounts from the host, and no other agent's state does. |
 | `arbox [OPTIONS] opencode ARGS...` | Run the OpenCode TUI. Binary baked into image; `~/.config/opencode` (config) and `~/.local/share/opencode` (auth in `auth.json`, sessions) mount from the host, and no other agent's state does. Host-local providers like Ollama on `localhost:11434` work via host networking on Linux; on Windows and macOS, Docker Desktop reaches them only with its opt-in host-networking feature enabled. |
 | `arbox [OPTIONS] agy ARGS...`   | Run Google Antigravity's `agy` CLI. Binary baked into image; `~/.gemini` and `~/.config/antigravity` mount from the host, and no other agent's state does. First-time auth uses agy's SSH-style URL+code flow since libsecret isn't reachable inside the container. |
 | `arbox [OPTIONS] grok ARGS...`  | Run xAI's Grok Build CLI. Binary baked into image; `~/.grok` mounts from the host (token lives in `~/.grok/auth.json`), and no other agent's state does. |
@@ -496,6 +496,20 @@ the socket, and `--mount-wayland` spells the default out — useful in scripts
 that must not silently run headless, since the bare default skips the mount
 when there is no session (a headless box still has to be able to run `arbox
 claude`).
+
+For `arbox codex`, interactive Wayland sessions automatically use a private
+tmux session that handles **Ctrl+V** through `wl-paste`. Text pastes normally;
+PNG/JPEG images are saved in `~/.codex/arbox/clipboard/` and attached to the
+current prompt. Those files persist through the existing Codex state mount,
+including `--profile` isolation. With `--no-mount-codex`, they are ephemeral.
+Wait for Codex to finish starting before pasting. This works around Codex's
+native clipboard reader requiring Wayland protocols that GNOME does not expose.
+
+Piped input/output, help/version requests, known noninteractive commands
+(such as `arbox codex exec`), and launches without Wayland run Codex directly.
+`arbox --no-mount-wayland codex` also skips the wrapper. The wrapper adds no
+host mounts and uses the image's existing Python, tmux, and wl-clipboard
+packages. It does not load your tmux config or change Codex's `/copy` command.
 
 What gets bound:
 
@@ -895,8 +909,8 @@ Files created inside the container will appear to be owned by UID/GID 1000 in th
 2. `host::require_supported_distro()` rejects non-Ubuntu hosts for now;
    launch verbs additionally call `host::require_git()` to demand a workspace.
 3. `image::ensure_built()` derives the image tag from the host codename, uid,
-   and an 8-char hash of the embedded Dockerfile bytes
-   (`arbox:<codename>-uid<uid>-<hash>`). When the Dockerfile changes, the tag
+   and an 8-char hash of the embedded Dockerfile and Codex wrapper
+   (`arbox:<codename>-uid<uid>-<hash>`). When either file changes, the tag
    changes, so missing-image detection automatically triggers a rebuild on
    the next launch.
 4. The Dockerfile starts from `ubuntu:<host-codename>` and is ordered around
@@ -941,7 +955,7 @@ Most behavior is controlled by what's on your host:
 - The container user and home directory come from `getpwuid_r`, not from
   `$USER` or `$HOME`.
 - The current directory selects the git workspace to mount.
-- Editing `src/Dockerfile` invalidates the cached image tag automatically;
+- Editing `src/Dockerfile` or `src/codex-wayland.py` invalidates the cached image tag automatically;
   the next launch verb rebuilds with no extra flags.
 - The agents (claude, codex, opencode, agy, grok) are pinned to `@latest` at build time,
   but Docker's layer cache keys on the literal `RUN` command — not on what
@@ -958,6 +972,7 @@ Most behavior is controlled by what's on your host:
 ```bash
 cargo build
 cargo test
+python3 -B -m unittest discover -s tests -p 'test_*.py'
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
