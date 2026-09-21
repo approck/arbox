@@ -697,7 +697,7 @@ pub fn validate_profile_name(name: &str) -> Result<()> {
 /// Shared skeleton for every agent verb: detect the host, demand a git
 /// workspace, pre-create the agent's state paths, then run the agent's
 /// binary with `injected` flags ahead of the user's trailing args. Codex
-/// goes through its clipboard wrapper, which selects tmux or direct exec.
+/// goes through its clipboard wrapper, which selects the pty proxy or direct exec.
 fn run_agent(
     agent: &'static str,
     injected: &[&str],

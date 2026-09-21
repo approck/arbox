@@ -225,7 +225,7 @@ clear message.
 | Command                         | Description |
 |---------------------------------|-------------|
 | `arbox [OPTIONS] claude ARGS...` | Run Claude Code with `--dangerously-skip-permissions`. Binary baked into image; `~/.claude` + `~/.claude.json` mount from the host, and no other agent's state does. With `--voice`, starts with voice mode already enabled. |
-| `arbox [OPTIONS] codex ARGS...` | Run Codex CLI with `--dangerously-bypass-approvals-and-sandbox`. Interactive Wayland sessions use a private tmux wrapper for Ctrl+V text and image paste. Binary baked into image; `~/.codex` mounts from the host, and no other agent's state does. |
+| `arbox [OPTIONS] codex ARGS...` | Run Codex CLI with `--dangerously-bypass-approvals-and-sandbox`. Interactive Wayland sessions use a pseudoterminal wrapper for Ctrl+V text and image paste. Binary baked into image; `~/.codex` mounts from the host, and no other agent's state does. |
 | `arbox [OPTIONS] opencode ARGS...` | Run the OpenCode TUI. Binary baked into image; `~/.config/opencode` (config) and `~/.local/share/opencode` (auth in `auth.json`, sessions) mount from the host, and no other agent's state does. Host-local providers like Ollama on `localhost:11434` work via host networking on Linux; on Windows and macOS, Docker Desktop reaches them only with its opt-in host-networking feature enabled. |
 | `arbox [OPTIONS] agy ARGS...`   | Run Google Antigravity's `agy` CLI. Binary baked into image; `~/.gemini` and `~/.config/antigravity` mount from the host, and no other agent's state does. First-time auth uses agy's SSH-style URL+code flow since libsecret isn't reachable inside the container. |
 | `arbox [OPTIONS] grok ARGS...`  | Run xAI's Grok Build CLI. Binary baked into image; `~/.grok` mounts from the host (token lives in `~/.grok/auth.json`), and no other agent's state does. |
@@ -497,8 +497,10 @@ that must not silently run headless, since the bare default skips the mount
 when there is no session (a headless box still has to be able to run `arbox
 claude`).
 
-For `arbox codex`, interactive Wayland sessions automatically use a private
-tmux session that handles **Ctrl+V** through `wl-paste`. Text pastes normally;
+For `arbox codex`, interactive Wayland sessions automatically run Codex behind
+a small pseudoterminal proxy that handles **Ctrl+V** through `wl-paste`. Every
+other byte passes through untouched, so terminal scrollback, mouse selection,
+and resizing work as usual. Text pastes normally;
 PNG/JPEG images are saved in `~/.codex/arbox/clipboard/` and attached to the
 current prompt. Those files persist through the existing Codex state mount,
 including `--profile` isolation. With `--no-mount-codex`, they are ephemeral.
@@ -508,8 +510,8 @@ native clipboard reader requiring Wayland protocols that GNOME does not expose.
 Piped input/output, help/version requests, known noninteractive commands
 (such as `arbox codex exec`), and launches without Wayland run Codex directly.
 `arbox --no-mount-wayland codex` also skips the wrapper. The wrapper adds no
-host mounts and uses the image's existing Python, tmux, and wl-clipboard
-packages. It does not load your tmux config or change Codex's `/copy` command.
+host mounts and uses the image's existing Python and wl-clipboard packages.
+It does not change Codex's `/copy` command.
 
 What gets bound:
 
