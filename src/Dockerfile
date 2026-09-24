@@ -126,6 +126,8 @@ RUN npm install -g \
 #     the socket by default (`--no-mount-wayland` withholds), the render
 #     nodes only under `--gpu`. No X11 server libs: the X11
 #     socket is never mounted.
+#   - openssh-client so git over SSH works under `arbox --ssh-agent`, which
+#     binds the host's agent socket at runtime. No keys are in the image.
 #   - unzip is what the deno and bun installs below unpack their releases with.
 #   - The rest are agent ergonomics: shells, search tools, network tools,
 #     wayland-clipboard for image paste, python + uv (later) for PEP-723
@@ -137,7 +139,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       postgresql-client redis-tools default-mysql-client \
       gdb \
       libudev-dev dfu-util picocom \
-      git git-lfs \
+      git git-lfs openssh-client \
       vim nano less sudo jq unzip zip \
       ripgrep fd-find bat tree tmux shellcheck \
       dnsutils iputils-ping \

@@ -197,7 +197,7 @@ impl Selection {
 /// The defaults are deliberately narrow. An agent verb passes its own name in
 /// `agents` and nothing else; a tool verb (`arbox wrangler`, `arbox gh`)
 /// passes its own name in `tools`; every other verb (`bash`, `run`,
-/// `playwright`) passes nothing at all. So `arbox codex` never sees your
+/// `playwright`, `deno`) passes nothing at all. So `arbox codex` never sees your
 /// Claude credentials or session history, `arbox playwright test` sees no
 /// credentials whatsoever, and a Cloudflare or GitHub token only reaches the
 /// container when you actually run that tool. `--mount-<name>` and
@@ -633,7 +633,8 @@ pub fn tool_summaries(host: &HostContext, sel: &Selection) -> Vec<(&'static str,
 
 /// Per-invocation launch options shared by every verb: the user's extra
 /// bind-mount paths, the optional `--profile` name, the per-tool mount
-/// overrides, the `--audio` / `--voice` / `--serial` / `--gpu` opt-ins, and the
+/// overrides, the `--audio` / `--voice` / `--serial` / `--gpu` / `--ssh-agent`
+/// opt-ins, and the
 /// `--mount-wayland` / `--no-mount-wayland` override of the display default.
 /// Bundled so adding a cross-cutting knob doesn't ripple through every verb
 /// function's signature.
@@ -664,6 +665,8 @@ pub struct Opts {
     /// Bind the host's DRM render nodes under `/dev/dri` into the container
     /// (`--gpu`).
     pub gpu: bool,
+    /// Bind the host's ssh-agent socket into the container (`--ssh-agent`).
+    pub ssh_agent: bool,
 }
 
 /// Which USB serial devices `--serial` should bind. Auto-detection binds
@@ -805,16 +808,31 @@ pub fn run_grok(extra: Vec<String>, opts: Opts) -> Result<ExitCode> {
 }
 
 pub fn run_playwright(extra: Vec<String>, opts: Opts) -> Result<ExitCode> {
-    let host = host::detect()?;
-    host::require_git(&host)?;
     // `playwright` is npm-installed globally in the image. Browsers are
     // baked in at /opt/ms-playwright (PLAYWRIGHT_BROWSERS_PATH set in the
     // Dockerfile), so this works without any host-side setup.
     // Nothing credential-bearing by default: a browser test run has no use
     // for your Claude, Codex, or Cloudflare credentials.
+    run_uncredentialed("playwright", extra, opts)
+}
+
+/// `arbox deno ...` — run the image's deno against the current workspace.
+///
+/// Mounts no state by default, like `bash` and `run`: a `deno task` that
+/// shells out to wrangler or gh gets that login only when asked for by name
+/// (`arbox --mount-wrangler deno task deploy`).
+pub fn run_deno(extra: Vec<String>, opts: Opts) -> Result<ExitCode> {
+    run_uncredentialed("deno", extra, opts)
+}
+
+/// Shared skeleton for the binary verbs that mount no agent or tool state
+/// unless a `--mount-<name>` asks for it.
+fn run_uncredentialed(bin: &'static str, extra: Vec<String>, opts: Opts) -> Result<ExitCode> {
+    let host = host::detect()?;
+    host::require_git(&host)?;
     let sel = select(&[], &[], &opts.mounts);
     ensure_state(&host, &sel, opts.profile.as_deref())?;
-    let mut argv = vec!["playwright".to_string()];
+    let mut argv = vec![bin.to_string()];
     argv.extend(extra);
     run(host, argv, opts, &sel)
 }
@@ -897,6 +915,7 @@ fn run(host: HostContext, argv: Vec<String>, opts: Opts, sel: &Selection) -> Res
         None => Some(detect_wayland(&host)).filter(|w| !w.is_empty()),
     };
     let gpu = opts.gpu.then(|| require_gpu(&host)).transpose()?;
+    let ssh_agent = opts.ssh_agent.then(require_ssh_agent).transpose()?;
     if let Some(serial) = &serial {
         // stderr, so `arbox run foo | bar` pipelines stay clean.
         eprintln!("arbox: {}", serial.launch_note());
@@ -977,6 +996,9 @@ fn run(host: HostContext, argv: Vec<String>, opts: Opts, sel: &Selection) -> Res
     }
     if let Some(gpu) = &gpu {
         gpu.apply(&mut cmd);
+    }
+    if let Some(ssh_agent) = &ssh_agent {
+        ssh_agent.apply(&mut cmd);
     }
 
     cmd.arg(&tag);
@@ -1122,6 +1144,88 @@ fn require_wayland(host: &HostContext) -> Result<WaylandAccess> {
         );
     }
     Ok(wayland)
+}
+
+/// The host's ssh-agent socket, handed in under `--ssh-agent` so `git` over
+/// SSH and plain `ssh` can authenticate with the keys the agent holds. The
+/// private keys never enter the container: `~/.ssh` stays unmounted, and the
+/// agent only answers signing requests. Off by default all the same, because
+/// a signature is as good as the key for as long as the container runs —
+/// anything inside can push to every SSH remote those keys unlock. The agent
+/// protocol also has no read-only mode: a client can add keys, and remove
+/// every key the host agent holds (`ssh-add -D`).
+///
+/// Mounts JUST the socket file, at its host path, with `SSH_AUTH_SOCK`
+/// pointing at it — the same shape as the Wayland socket, and for the same
+/// reason: the directory around it (`$XDG_RUNTIME_DIR`, or ssh-agent's
+/// `/tmp/ssh-*`) holds other things that stay on the host. The agent accepts
+/// the connection because `--user` makes the peer uid match its own.
+pub struct SshAgentAccess {
+    /// The agent socket on the host, bind-mounted at the same path.
+    socket: Option<PathBuf>,
+}
+
+impl SshAgentAccess {
+    fn is_empty(&self) -> bool {
+        self.socket.is_none()
+    }
+
+    /// Append the docker flags that carry this access into the container.
+    fn apply(&self, cmd: &mut Command) {
+        let Some(sock) = self.socket.as_ref().and_then(|p| p.to_str()) else {
+            return;
+        };
+        cmd.arg("--mount")
+            .arg(format!("type=bind,src={sock},dst={sock}"));
+        cmd.arg("-e").arg(format!("SSH_AUTH_SOCK={sock}"));
+    }
+
+    /// One-line description for `arbox status`.
+    pub fn summary(&self) -> String {
+        match &self.socket {
+            Some(s) => format!("agent socket {} (bound only with --ssh-agent)", s.display()),
+            None => "no ssh-agent detected on host".to_string(),
+        }
+    }
+}
+
+/// Where the host's ssh-agent listens: `$SSH_AUTH_SOCK`, when it is an
+/// absolute path. OpenSSH itself resolves a relative value against the cwd,
+/// which names nothing stable enough to bind.
+fn ssh_agent_socket_path(get: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    Some(PathBuf::from(get("SSH_AUTH_SOCK")?)).filter(|p| p.is_absolute())
+}
+
+/// What ssh-agent the host currently offers. Pure detection — no error when
+/// there's nothing, since `arbox status` reports the empty case too.
+///
+/// Linux-only: Docker Desktop's Linux VM can't bind a host-side unix socket
+/// on Windows, and on macOS it would need Docker Desktop's own forwarded
+/// socket rather than the host's `$SSH_AUTH_SOCK`.
+pub fn detect_ssh_agent() -> SshAgentAccess {
+    if !cfg!(target_os = "linux") {
+        return SshAgentAccess { socket: None };
+    }
+    let socket = ssh_agent_socket_path(&|var| std::env::var_os(var)).filter(|p| p.exists());
+    SshAgentAccess { socket }
+}
+
+/// `detect_ssh_agent`, but for the `--ssh-agent` path where finding nothing
+/// is a hard error — launching without the agent would just move the failure
+/// to the first `git push`.
+fn require_ssh_agent() -> Result<SshAgentAccess> {
+    let agent = detect_ssh_agent();
+    if agent.is_empty() {
+        if cfg!(target_os = "linux") {
+            bail!(
+                "--ssh-agent: no ssh-agent socket found — expected $SSH_AUTH_SOCK to name an                  existing socket by absolute path. Start an agent (`eval $(ssh-agent)`) or                  log in to a desktop session that runs one."
+            );
+        }
+        bail!(
+            "--ssh-agent is Linux-only: Docker Desktop's Linux VM cannot bind the host's agent              socket on Windows or macOS"
+        );
+    }
+    Ok(agent)
 }
 
 /// The host GPU plumbing `--gpu` hands to the container: the DRM RENDER
@@ -2606,7 +2710,7 @@ mod tests {
         for (rel, _) in agent_state_paths(&agent_names()) {
             assert!(
                 dst(&specs, &format!("/home/jason/{rel}")).is_none(),
-                "{rel} must not be mounted by bash/run/playwright"
+                "{rel} must not be mounted by bash/run/playwright/deno"
             );
         }
     }
@@ -2834,6 +2938,64 @@ mod tests {
         assert_eq!(
             some.summary(),
             "socket /run/user/1000/wayland-0 (bound by default; --no-mount-wayland to withhold)"
+        );
+    }
+
+    #[test]
+    fn ssh_agent_socket_resolution() {
+        use std::ffi::OsString;
+        let abs = |var: &str| {
+            (var == "SSH_AUTH_SOCK").then(|| OsString::from("/run/user/1000/keyring/ssh"))
+        };
+        assert_eq!(
+            ssh_agent_socket_path(&abs),
+            Some(PathBuf::from("/run/user/1000/keyring/ssh"))
+        );
+        let rel = |var: &str| (var == "SSH_AUTH_SOCK").then(|| OsString::from("agent.sock"));
+        assert_eq!(ssh_agent_socket_path(&rel), None);
+        assert_eq!(ssh_agent_socket_path(&|_| None), None);
+    }
+
+    /// The docker flags are the contract: the socket at its own path and
+    /// SSH_AUTH_SOCK pointing at it, nothing from ~/.ssh.
+    #[test]
+    fn ssh_agent_apply_emits_socket_and_env() {
+        let access = SshAgentAccess {
+            socket: Some(PathBuf::from("/tmp/ssh-XXXXabcd/agent.1234")),
+        };
+        let mut cmd = Command::new("docker");
+        access.apply(&mut cmd);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "--mount",
+                "type=bind,src=/tmp/ssh-XXXXabcd/agent.1234,dst=/tmp/ssh-XXXXabcd/agent.1234",
+                "-e",
+                "SSH_AUTH_SOCK=/tmp/ssh-XXXXabcd/agent.1234",
+            ]
+        );
+
+        let none = SshAgentAccess { socket: None };
+        let mut cmd = Command::new("docker");
+        none.apply(&mut cmd);
+        assert_eq!(cmd.get_args().count(), 0);
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn ssh_agent_summary_reports_empty_and_populated() {
+        let none = SshAgentAccess { socket: None };
+        assert_eq!(none.summary(), "no ssh-agent detected on host");
+        let some = SshAgentAccess {
+            socket: Some(PathBuf::from("/run/user/1000/keyring/ssh")),
+        };
+        assert_eq!(
+            some.summary(),
+            "agent socket /run/user/1000/keyring/ssh (bound only with --ssh-agent)"
         );
     }
 

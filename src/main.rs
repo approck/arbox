@@ -97,6 +97,14 @@ struct Cli {
     #[arg(long = "gpu")]
     gpu: bool,
 
+    /// Bind the host's ssh-agent socket ($SSH_AUTH_SOCK) into the container,
+    /// so git over SSH and plain ssh authenticate with the keys the agent
+    /// holds. The keys themselves stay on the host; anything inside can ask
+    /// the agent to sign for as long as the container runs. Off by default;
+    /// fails if the host has no agent. Linux only.
+    #[arg(long = "ssh-agent")]
+    ssh_agent: bool,
+
     // Per-agent state mounts. Each agent verb mounts its OWN state and
     // nothing else; every other verb (bash, run, playwright) mounts none. So
     // `arbox codex` cannot read your Claude credentials or session history,
@@ -257,6 +265,17 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Run deno (JS/TS runtime + task runner): `arbox deno task dev`.
+    ///
+    /// Runs the deno baked into the image against the current workspace. No
+    /// agent or tool state is mounted; ask for what a task needs by name:
+    /// `arbox --mount-wrangler deno task deploy`. Everything after `deno` is
+    /// forwarded verbatim.
+    #[command(disable_help_flag = true)]
+    Deno {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Run the Cloudflare Workers CLI: `arbox wrangler dev`.
     ///
     /// Runs the wrangler baked into the image against the current workspace,
@@ -335,6 +354,7 @@ impl Cmd {
             Cmd::Grok { args } => ("grok", args),
             Cmd::Bash { args } => ("bash", args),
             Cmd::Playwright { args } => ("playwright", args),
+            Cmd::Deno { args } => ("deno", args),
             Cmd::Wrangler { args } => ("wrangler", args),
             Cmd::Gh { args } => ("gh", args),
             Cmd::Run { cmd } => ("run", cmd),
@@ -473,6 +493,7 @@ fn main() -> ExitCode {
             _ => None,
         },
         gpu: cli.gpu,
+        ssh_agent: cli.ssh_agent,
         mounts,
     };
     warn_misplaced_options(&cli.cmd);
@@ -494,6 +515,7 @@ fn dispatch(cmd: Cmd, opts: launch::Opts) -> Result<ExitCode> {
         Cmd::Grok { args } => launch::run_grok(args, opts),
         Cmd::Bash { args } => launch::run_bash(args, opts),
         Cmd::Playwright { args } => launch::run_playwright(args, opts),
+        Cmd::Deno { args } => launch::run_deno(args, opts),
         Cmd::Wrangler { args } => launch::run_wrangler(args, opts),
         Cmd::Gh { args } => launch::run_gh(args, opts),
         Cmd::Run { cmd } => launch::run_argv(cmd, opts),
@@ -531,6 +553,10 @@ mod tests {
         assert!(!cli.audio);
         assert!(cli.mount_gh);
         assert_eq!(passthrough(cli.cmd), ["--resume", "--voice"]);
+
+        let cli = parse(&["--mount-wrangler", "deno", "task", "deploy", "--help"]);
+        assert!(cli.mount_wrangler);
+        assert_eq!(passthrough(cli.cmd), ["task", "deploy", "--help"]);
 
         let cli = parse(&["--audio", "run", "cargo", "test"]);
         assert!(cli.audio);

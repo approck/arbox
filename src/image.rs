@@ -306,7 +306,7 @@ pub fn print_status(profile: Option<&str>, mounts: &crate::launch::MountOverride
     for (name, credential) in crate::launch::tool_names() {
         println!("  `arbox {name}` mounts {name}'s config dir ({credential});");
     }
-    println!("  bash, run and playwright mount none of it.");
+    println!("  bash, run, playwright and deno mount none of it.");
     println!("  override on any verb with --mount-<name> / --no-mount-<name>.");
     for (name, line) in crate::launch::tool_summaries(&host, &sel) {
         println!("  {name} config: {line}");
@@ -334,6 +334,7 @@ pub fn print_status(profile: Option<&str>, mounts: &crate::launch::MountOverride
         "gpu:     {}",
         crate::launch::detect_gpu(&nvidia).summary(&nvidia)
     );
+    println!("ssh:     {}", crate::launch::detect_ssh_agent().summary());
     Ok(())
 }
 
