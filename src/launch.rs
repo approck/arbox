@@ -635,7 +635,7 @@ pub fn tool_summaries(host: &HostContext, sel: &Selection) -> Vec<(&'static str,
 /// Per-invocation launch options shared by every verb: the user's extra
 /// bind-mount paths, the optional `--profile` name, the per-tool mount
 /// overrides, the `--audio` / `--voice` / `--serial` / `--gpu` / `--ssh-agent`
-/// opt-ins, and the
+/// / `--check-runner` opt-ins, and the
 /// `--mount-wayland` / `--no-mount-wayland` override of the display default.
 /// Bundled so adding a cross-cutting knob doesn't ripple through every verb
 /// function's signature.
@@ -668,6 +668,12 @@ pub struct Opts {
     pub gpu: bool,
     /// Bind the host's ssh-agent socket into the container (`--ssh-agent`).
     pub ssh_agent: bool,
+    /// Serve a check runner for this session (`--check-runner`), so the
+    /// container can run target code in throwaway sibling containers.
+    pub check_runner: bool,
+    /// Keep the check runner's scratch dirs when the session ends
+    /// (`--keep-scratch-dirs`).
+    pub keep_scratch_dirs: bool,
 }
 
 /// Which USB serial devices `--serial` should bind. Auto-detection binds
@@ -941,6 +947,15 @@ fn run(host: HostContext, argv: Vec<String>, opts: Opts, sel: &Selection) -> Res
         .ssh_agent
         .then(|| require_ssh_agent(&host))
         .transpose()?;
+    #[cfg(target_family = "unix")]
+    let check_runner = opts
+        .check_runner
+        .then(|| crate::check_runner::prepare(&host.home, opts.keep_scratch_dirs))
+        .transpose()?;
+    #[cfg(not(target_family = "unix"))]
+    if opts.check_runner {
+        bail!("--check-runner is Linux-only");
+    }
     if let Some(serial) = &serial {
         // stderr, so `arbox run foo | bar` pipelines stay clean.
         eprintln!("arbox: {}", serial.launch_note());
@@ -1025,6 +1040,17 @@ fn run(host: HostContext, argv: Vec<String>, opts: Opts, sel: &Selection) -> Res
     if let Some(ssh_agent) = &ssh_agent {
         ssh_agent.apply(&mut cmd);
     }
+    // Serving starts only once the image exists, since every check runs it.
+    // Dropping the runner after `docker run` returns ends the session's
+    // checks and removes their scratch.
+    #[cfg(target_family = "unix")]
+    let _check_runner = match check_runner {
+        Some(prepared) => {
+            CheckRunnerAccess::of(&prepared).apply(&mut cmd);
+            Some(start_check_runner(prepared, &host, &tag)?)
+        }
+        None => None,
+    };
 
     cmd.arg(&tag);
     for a in &argv {
@@ -2545,6 +2571,84 @@ fn device_owner_and_major(_path: &Path) -> Option<(u32, u32)> {
     None
 }
 
+/// Where the check runner's socket appears inside the session container.
+#[cfg(target_family = "unix")]
+const CHECK_SOCKET_IN_CONTAINER: &str = "/run/arbox/runner.sock";
+
+/// What `--check-runner` hands the session container: the runner's socket,
+/// through which it can run commands in throwaway sibling containers
+/// (`src/check_runner.rs`), and a READ-ONLY view of those checks' scratch
+/// dirs, so the agent can read what a check wrote but never write there
+/// itself. The read-only half is load-bearing: the runner bind-mounts a
+/// check's scratch dir by path, so a path the agent could swap for a symlink
+/// between creation and mount would let it mount anything into a check.
+/// Nothing here is bound without the flag, because the socket leads to a host
+/// process that starts containers.
+#[cfg(target_family = "unix")]
+struct CheckRunnerAccess {
+    socket: PathBuf,
+    scratch_root: PathBuf,
+}
+
+#[cfg(target_family = "unix")]
+impl CheckRunnerAccess {
+    fn of(runner: &crate::check_runner::Prepared) -> Self {
+        Self {
+            socket: runner.socket().to_path_buf(),
+            scratch_root: runner.scratch_root().to_path_buf(),
+        }
+    }
+
+    /// Append the docker flags that carry this access into the container.
+    fn apply(&self, cmd: &mut Command) {
+        cmd.arg("--mount").arg(format!(
+            "type=bind,src={},dst={CHECK_SOCKET_IN_CONTAINER}",
+            self.socket.display()
+        ));
+        cmd.arg("-e")
+            .arg(format!("ARBOX_CHECK_SOCKET={CHECK_SOCKET_IN_CONTAINER}"));
+        let root = self.scratch_root.display();
+        cmd.arg("--mount")
+            .arg(format!("type=bind,src={root},dst={root},readonly"));
+        cmd.arg("-e")
+            .arg(format!("ARBOX_CHECK_SCRATCH_ROOT={root}"));
+    }
+}
+
+/// One-line description of `--check-runner` for `arbox status`. There is no
+/// host resource to detect: the runner exists only while a session runs.
+pub fn check_runner_summary() -> &'static str {
+    "not running (started per session only with --check-runner; Linux only)"
+}
+
+/// Start serving checks for this session. Checks see the workspace, an
+/// out-of-tree git common dir, and the host toolchain read-only — the same
+/// sources `mount_specs` gives the session container, minus every credential
+/// and socket.
+#[cfg(target_family = "unix")]
+fn start_check_runner(
+    prepared: crate::check_runner::Prepared,
+    host: &HostContext,
+    tag: &str,
+) -> Result<crate::check_runner::Running> {
+    let (workspace, common) = host::require_git(host)?;
+    let mut read_only = Vec::new();
+    if !common.starts_with(workspace) {
+        read_only.push(common.to_path_buf());
+    }
+    if !host::bakes_rustup() {
+        read_only.push(host.home.join(".rustup"));
+        read_only.push(host.home.join(".cargo"));
+    }
+    prepared.start(crate::check_runner::Target {
+        tag: tag.to_string(),
+        uid: host.uid,
+        gid: host.gid,
+        workspace: workspace.to_path_buf(),
+        read_only,
+    })
+}
+
 /// Resolve and append user-specified `--rw`/`--ro` paths as required mounts.
 /// Each path is canonicalized (so symlinks and relative paths resolve to a
 /// real absolute location) and mounted at the same path on both sides.
@@ -3647,6 +3751,37 @@ mod tests {
         assert_eq!(access.majors, vec![libc::major(rdev)]);
         // /dev/null is root:root — no supplementary group to hand out.
         assert!(access.gids.is_empty());
+    }
+
+    /// The docker flags are the contract: the socket at its fixed container
+    /// path, and the scratch root READ-ONLY at its own path, each with the env
+    /// var `arbox-check` reads.
+    #[cfg(target_family = "unix")]
+    #[test]
+    fn check_runner_apply_emits_socket_and_read_only_scratch() {
+        let access = CheckRunnerAccess {
+            socket: PathBuf::from("/home/jason/.arbox/run/42-0000beef/runner.sock"),
+            scratch_root: PathBuf::from("/home/jason/.arbox/checks/42-0000beef"),
+        };
+        let mut cmd = Command::new("docker");
+        access.apply(&mut cmd);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "--mount",
+                "type=bind,src=/home/jason/.arbox/run/42-0000beef/runner.sock,dst=/run/arbox/runner.sock",
+                "-e",
+                "ARBOX_CHECK_SOCKET=/run/arbox/runner.sock",
+                "--mount",
+                "type=bind,src=/home/jason/.arbox/checks/42-0000beef,dst=/home/jason/.arbox/checks/42-0000beef,readonly",
+                "-e",
+                "ARBOX_CHECK_SCRATCH_ROOT=/home/jason/.arbox/checks/42-0000beef",
+            ]
+        );
     }
 
     #[test]

@@ -40,6 +40,11 @@ paths. The threat model and what's in/out of scope is documented in the
 - Any of the opt-in ones reaching the container without its flag, the
   Wayland socket reaching it under `--no-mount-wayland`, or a `card*` node
   reaching it at all.
+- Under `--check-runner`: anything a request through the runner socket can
+  obtain beyond the fixed check template in
+  [src/arbox-check.md](src/arbox-check.md) — a network, a mount, a device, a
+  capability, another image, writes outside the check's own scratch dir — or
+  the runner socket reaching a container launched without the flag.
 - Code execution on the host triggered by something that should run only
   inside the container, such as a malicious build script.
 - Privilege escalation on the host that the tool's design enables.
@@ -65,8 +70,9 @@ paths. The threat model and what's in/out of scope is documented in the
 - Signing with, adding to, or removing keys from the host ssh-agent under
   `--ssh-agent`.
 - Anything that requires the attacker to already have host shell.
-- Network access from inside the container. `arbox` intentionally uses host
-  networking.
+- Network access from inside the session container. `arbox` intentionally
+  uses host networking. (Check containers under `--check-runner` have no
+  network; one that does is in scope.)
 
 ## Supported versions
 

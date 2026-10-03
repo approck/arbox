@@ -526,6 +526,12 @@ ENV OPENCODE_DISABLE_AUTOUPDATE=true
 # wrapper-only edits reuse all downloaded tools and agents.
 COPY codex-wayland.py /usr/local/libexec/arbox-codex.py
 
+# Client for `arbox --check-runner`: runs one command in a throwaway sibling
+# container through the runner socket the session mounts (src/arbox-check.md).
+# Without that socket it only explains how to get one. Below the agent installs
+# for the same reason as the Codex wrapper: edits here rebuild nothing else.
+COPY --chmod=0755 arbox-check.py /usr/local/bin/arbox-check
+
 USER ${HOST_USER}
 WORKDIR ${HOST_HOME}
 CMD ["/bin/bash", "-l"]

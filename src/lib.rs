@@ -1,3 +1,5 @@
+#[cfg(target_family = "unix")]
+pub mod check_runner;
 pub mod dockerfile;
 pub mod git;
 pub mod host;

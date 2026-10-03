@@ -138,6 +138,16 @@ or a process that you intentionally gave access to your mounted credentials.
   unlock — until the container exits. The agent protocol has no read-only
   mode: a client can also add keys or remove every key the agent holds. See
   [SSH agent](#ssh-agent---ssh-agent).
+- **Target code runs in throwaway check containers only with
+  `--check-runner`.** With the flag, the host `arbox` process serves a socket
+  that is mounted into the container, plus a read-only view of the checks'
+  scratch dirs. Through it, `arbox-check run` starts a sibling container from a
+  fixed template: no network, the workspace and toolchain read-only, one
+  writable scratch dir, all capabilities dropped, and memory, CPU, process,
+  and time limits. Nothing else is mounted in a check: no credentials, agent
+  state, or sockets. The socket is still a path from the container to a host
+  process that starts containers, so it stays opt-in and per-invocation. See
+  [Sandboxed checks](#sandboxed-checks---check-runner).
 - **Host UID/GID are mirrored** so files written from the container are owned
   by you on the host.
 - **The container uses host networking** (`--network host`) because coding
@@ -220,7 +230,7 @@ with chromium + firefox baked in (~700 MB just for the browsers), and all five
 coding agents (claude, codex, opencode, agy, grok). Subsequent launches reuse the per-host
 image tag, which is `arbox:<ubuntu-codename>-uid<uid>-<dockerfile-hash>`.
 The build-content hash is the trailing 8 hex chars; editing the embedded
-Dockerfile or Codex clipboard wrapper changes the hash, which makes the next launch verb
+Dockerfile, Codex clipboard wrapper, or `arbox-check` client changes the hash, which makes the next launch verb
 notice the missing tag and rebuild automatically. `arbox clean` wipes every
 image with your host's prefix, including stale ones from earlier Dockerfile
 revisions.
@@ -248,8 +258,8 @@ clear message.
 | `arbox update`                  | Refresh the baked-in agents (claude, codex, opencode, agy, grok) to their latest published versions, rebuilding only the agent layers (quick — the apt/node/playwright layers stay cached). Builds the image from scratch if it doesn't exist yet. |
 | `arbox update --force`          | Full clean rebuild of the entire image (`--no-cache`): re-runs apt, node, the Playwright browser downloads, everything. |
 | `arbox install-nvidia-container-toolkit` | Install the NVIDIA Container Toolkit on an Ubuntu host (apt via sudo, every step printed first), the piece `--gpu` needs for an NVIDIA GPU. Also choice (2) of the menu `--gpu` shows when it is missing. See [NVIDIA](#nvidia). |
-| `arbox status`                  | Show host facts, mount layout, image presence, network mode, whether the wrangler and gh config dirs are bound, and detected host audio, USB serial devices, Wayland socket, and GPU nodes. Works outside a git repository (skips the workspace mount in that case). |
-| `arbox clean`                   | Remove every arbox image whose tag has the current host's prefix. |
+| `arbox status`                  | Show host facts, mount layout, image presence, network mode, whether the wrangler and gh config dirs are bound, detected host audio, USB serial devices, Wayland socket, and GPU nodes, and the check runner. Works outside a git repository (skips the workspace mount in that case). |
+| `arbox clean`                   | Remove every arbox image whose tag has the current host's prefix, after removing check containers and `~/.arbox/run` / `~/.arbox/checks` dirs left by `--check-runner` sessions that are no longer running. |
 
 **arbox options go before the verb. Everything after the verb belongs to the
 verb**, verbatim — arbox parses none of it, not even `--help`:
@@ -747,6 +757,58 @@ gpu:     /dev/dri/renderD128 (bound only with --gpu); NVIDIA driver 580.65.06 pr
 `--gpu` is Linux-only. It errors out immediately on both Windows and macOS,
 since Docker Desktop's VM has no DRM passthrough on either.
 
+### Sandboxed checks (`--check-runner`)
+
+`arbox --check-runner` lets the session run target code — builds, tests,
+fixtures — in a throwaway container per command, instead of in the session
+container that holds your agent's credentials:
+
+```bash
+arbox --check-runner claude
+# inside, the agent (or you) runs:
+arbox-check run --scratch h1 -- cargo test
+arbox-check run --scratch h1 --cwd "$PWD/crates/core" --timeout 120 -- cargo test parser
+printf 'fixture' | arbox-check run --scratch h2 -- sh -c 'cat > input && ./parse input'
+arbox-check describe
+```
+
+Each `arbox-check run` starts a sibling container from the session's image,
+built by the host `arbox` process from a fixed template:
+
+| | |
+|---|---|
+| Network | none (`--network none`; a private loopback only) |
+| Read-only | the workspace, an out-of-tree git common dir, `~/.rustup`, `~/.cargo`, the image's root filesystem |
+| Writable | the check's scratch dir `~/.arbox/checks/<session>/<id>/` (`HOME` is `<scratch>/home`, `CARGO_TARGET_DIR` is `<scratch>/target`) and a private 512 MiB `/tmp` |
+| Not present | agent state and credentials, `~/.gitconfig`, the Wayland and audio sockets, devices, the runner socket |
+| Environment | the image's defaults, `HOME`, `LANG`, `CARGO_NET_OFFLINE=true`, `CARGO_TARGET_DIR`, and `--env NAME=VALUE`; nothing from the session or the host |
+| Privileges | your uid:gid, all capabilities dropped, `no-new-privileges` (the image's sudo cannot elevate) |
+| Limits | memory 2048 MiB, 512 processes, 2 CPUs, 600 s, 1 GiB per file by default; a request may raise them up to 8192 MiB, 4096 processes, the host's cores, and 3600 s |
+
+At most four checks run at once; more wait for a slot. Every check is a
+separate container with its own cgroup, PID namespace, `/tmp` and loopback,
+so parallel checks cannot see, starve, or out-of-memory each other or the
+session. `arbox-check` streams the check's output, forwards stdin when it is
+not a terminal, and exits with the check's status; a timeout exits 124, an
+out-of-memory kill 137, and a refused request 125. The protocol and threat
+model are in [src/arbox-check.md](src/arbox-check.md).
+
+Checks with the same `--scratch` id share that dir, so one id's build cache
+carries over between its own checks. The session sees every scratch dir
+read-only, which is how it reads a check's output. Only checks can write
+there, so the session cannot plant a symlink that the runner would then
+mount. When the session ends, its check containers and scratch dirs are
+removed; `--keep-scratch-dirs` keeps the scratch for post-mortem debugging
+and prints where it is. If `arbox` itself is killed, `arbox clean` removes
+what the session left behind.
+
+Dependencies are not fetched: a check can use only what is already present,
+such as crates in the `~/.cargo` registry or an existing `node_modules`. Disk
+use in scratch is capped per file only.
+
+`--check-runner` is Linux-only. It errors out immediately on Windows and
+macOS. `arbox status` shows it on its `checks:` line.
+
 ### Auth profiles (`--profile`)
 
 By default each agent uses its standard host location, so arbox shares your
@@ -1008,7 +1070,8 @@ Files created inside the container will appear to be owned by UID/GID 1000 in th
 2. `host::require_supported_distro()` rejects non-Ubuntu hosts for now;
    launch verbs additionally call `host::require_git()` to demand a workspace.
 3. `image::ensure_built()` derives the image tag from the host codename, uid,
-   and an 8-char hash of the embedded Dockerfile and Codex wrapper
+   and an 8-char hash of the embedded Dockerfile, Codex wrapper, and
+   `arbox-check` client
    (`arbox:<codename>-uid<uid>-<hash>`). When either file changes, the tag
    changes, so missing-image detection automatically triggers a rebuild on
    the next launch.
@@ -1048,7 +1111,9 @@ Files created inside the container will appear to be owned by UID/GID 1000 in th
    /dev/snd` (see [Audio](#audio---audio---voice)), `--serial` adds `--device` for each USB
    serial node (see [USB serial](#usb-serial---serial)), and `--ssh-agent`
    adds the agent socket plus `~/.ssh/known_hosts` and `~/.ssh/config`
-   read-only (see [SSH agent](#ssh-agent---ssh-agent)).
+   read-only (see [SSH agent](#ssh-agent---ssh-agent)). `--check-runner`
+   starts the check runner and adds its socket and the read-only checks root
+   (see [Sandboxed checks](#sandboxed-checks---check-runner)).
 
 ## Customization
 
@@ -1058,7 +1123,7 @@ Most behavior is controlled by what's on your host:
 - The container user and home directory come from `getpwuid_r`, not from
   `$USER` or `$HOME`.
 - The current directory selects the git workspace to mount.
-- Editing `src/Dockerfile` or `src/codex-wayland.py` invalidates the cached image tag automatically;
+- Editing `src/Dockerfile`, `src/codex-wayland.py`, or `src/arbox-check.py` invalidates the cached image tag automatically;
   the next launch verb rebuilds with no extra flags.
 - The agents (claude, codex, opencode, agy, grok) are pinned to `@latest` at build time,
   but Docker's layer cache keys on the literal `RUN` command — not on what

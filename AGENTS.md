@@ -54,7 +54,7 @@ Do NOT start with grep searches. The README is the documentation index.
 
 ## CREATE OR MODIFY CODE
 
-- Match the existing module layout: `host` collects host facts, `git` resolves workspace paths, `image` builds and inspects Docker images, `launch` orchestrates container execution, `dockerfile`/`osrelease`/`passwd`/`path` stay small and focused.
+- Match the existing module layout: `host` collects host facts, `git` resolves workspace paths, `image` builds and inspects Docker images, `launch` orchestrates container execution, `check_runner` serves `--check-runner`'s socket and builds check containers (its protocol and threat model are in `src/arbox-check.md`), `dockerfile`/`osrelease`/`passwd`/`path` stay small and focused.
 - Anything that hands the container new host access (a device, a socket, a mount) MUST follow the existing opt-in pattern: a `--flag` in `src/main.rs`, a `*Access` struct in `src/launch.rs` with `detect_*` (pure, never errors), `require_*` (bails when the flag finds nothing), `apply(&mut Command)`, and `summary()`, a line in `arbox status` (`src/image.rs`), a `README.md` security-model bullet plus a flag section, and a test asserting the exact docker flags emitted. `AudioAccess` (`--voice`) and `SerialAccess` (`--serial`) are the reference shapes.
 - Remember `--user uid:gid` drops supplementary groups: any 0660 device node needs `--group-add` for its owning gid or it is unopenable inside the container.
 - Nothing is mounted or bound by default beyond what the README's security model lists. Widening the default is a security-posture change: stop and ask before doing it.
