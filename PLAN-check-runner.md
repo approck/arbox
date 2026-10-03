@@ -228,7 +228,7 @@ As built, where it differs from the bullets below:
   touching the outside dir.
   Python tests for `arbox-check` framing in `tests/test_arbox_check.py`.
 
-### Commit 2 — ⬜ browser mode + security-audit recipe
+### Commit 2 — ✅ browser mode + security-audit recipe
 
 - `--browser` limits and `--shm-size` in the template, with tests.
 - README section: the security-audit recipe below, and a browser smoke test.

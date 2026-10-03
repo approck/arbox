@@ -62,6 +62,17 @@ const DEFAULT_LIMITS: Limits = Limits {
     timeout_secs: 600,
 };
 
+/// Defaults for `--browser` checks: Chromium and Firefox need more memory,
+/// and spawn many processes and threads.
+const BROWSER_LIMITS: Limits = Limits {
+    memory_mb: 4096,
+    pids: 2048,
+    ..DEFAULT_LIMITS
+};
+/// `/dev/shm` for browser checks. Docker's 64 MB default crashes Chromium on
+/// any non-trivial page.
+const BROWSER_SHM_SIZE: &str = "1g";
+
 /// The most a request may ask for. CPUs are capped by the host's core count
 /// instead (`Session::max_cpus`).
 const MAX_MEMORY_MB: u64 = 8192;
@@ -92,10 +103,15 @@ struct Session {
 }
 
 impl Session {
-    fn defaults(&self) -> Limits {
+    fn defaults(&self, browser: bool) -> Limits {
+        let base = if browser {
+            BROWSER_LIMITS
+        } else {
+            DEFAULT_LIMITS
+        };
         Limits {
-            cpus: DEFAULT_LIMITS.cpus.min(self.max_cpus),
-            ..DEFAULT_LIMITS
+            cpus: base.cpus.min(self.max_cpus),
+            ..base
         }
     }
 
@@ -121,6 +137,7 @@ struct CheckRequest {
     cwd: PathBuf,
     env: BTreeMap<String, String>,
     limits: Limits,
+    browser: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -145,6 +162,8 @@ struct WireRequest {
     pids: Option<u64>,
     cpus: Option<f64>,
     timeout_secs: Option<u64>,
+    #[serde(default)]
+    browser: bool,
 }
 
 #[derive(Serialize)]
@@ -163,6 +182,8 @@ struct Description<'a> {
     scratch_root: &'a Path,
     network: &'static str,
     defaults: Limits,
+    browser_defaults: Limits,
+    browser_shm_size: &'static str,
     maxima: Limits,
     parallel: usize,
     fsize_bytes: u64,
@@ -222,7 +243,7 @@ fn validate(w: WireRequest, s: &Session) -> Result<CheckRequest> {
             bail!("env {name} must not contain NUL bytes");
         }
     }
-    let (d, m) = (s.defaults(), s.maxima());
+    let (d, m) = (s.defaults(w.browser), s.maxima());
     let limits = Limits {
         memory_mb: within("memory_mb", w.memory_mb, d.memory_mb, m.memory_mb)?,
         pids: within("pids", w.pids, d.pids, m.pids)?,
@@ -245,6 +266,7 @@ fn validate(w: WireRequest, s: &Session) -> Result<CheckRequest> {
         cwd,
         env: w.env,
         limits,
+        browser: w.browser,
     })
 }
 
@@ -309,6 +331,9 @@ fn docker_run_args(s: &Session, name: &str, req: &CheckRequest) -> Vec<String> {
     ]);
     push(&["--ulimit", &format!("fsize={FSIZE_BYTES}")]);
     push(&["--tmpfs", &format!("/tmp:rw,nosuid,nodev,size={TMP_SIZE}")]);
+    if req.browser {
+        push(&["--shm-size", BROWSER_SHM_SIZE]);
+    }
     push(&["--mount", &bind(&t.workspace, true)]);
     for p in &t.read_only {
         push(&["--mount", &bind(p, true)]);
@@ -339,7 +364,9 @@ fn describe(s: &Session) -> Description<'_> {
         read_only: &s.target.read_only,
         scratch_root: &s.scratch_root,
         network: "none (own loopback only)",
-        defaults: s.defaults(),
+        defaults: s.defaults(false),
+        browser_defaults: s.defaults(true),
+        browser_shm_size: BROWSER_SHM_SIZE,
         maxima: s.maxima(),
         parallel: PARALLEL,
         fsize_bytes: FSIZE_BYTES,
@@ -987,6 +1014,7 @@ mod tests {
                 cwd: PathBuf::from("/home/jason/.arbox/checks/4242-0000beef/h1"),
                 env: BTreeMap::new(),
                 limits: DEFAULT_LIMITS,
+                browser: false,
             }
         );
         assert_eq!(
@@ -1147,12 +1175,43 @@ mod tests {
         );
     }
 
+    /// A browser check is the same template plus a real `/dev/shm`, with
+    /// larger defaults that explicit limits still override.
+    #[test]
+    fn browser_checks_add_shm_and_raise_defaults() {
+        let plain = run_op(r#"{"op":"run","argv":["playwright","test"],"scratch":"b1"}"#).unwrap();
+        let browser =
+            run_op(r#"{"op":"run","argv":["playwright","test"],"scratch":"b1","browser":true}"#)
+                .unwrap();
+        assert_eq!(browser.limits.memory_mb, 4096);
+        assert_eq!(browser.limits.pids, 2048);
+        assert_eq!(browser.limits.timeout_secs, DEFAULT_LIMITS.timeout_secs);
+
+        let same_limits = CheckRequest {
+            limits: browser.limits,
+            ..plain
+        };
+        let mut expected = docker_run_args(&session(), "c", &same_limits);
+        let after_tmpfs = expected.iter().position(|a| a == "--tmpfs").unwrap() + 2;
+        expected.splice(
+            after_tmpfs..after_tmpfs,
+            ["--shm-size".to_string(), "1g".to_string()],
+        );
+        assert_eq!(docker_run_args(&session(), "c", &browser), expected);
+
+        let capped =
+            run_op(r#"{"op":"run","argv":["x"],"scratch":"b1","browser":true,"memory_mb":1024}"#)
+                .unwrap();
+        assert_eq!(capped.limits.memory_mb, 1024);
+    }
+
     #[test]
     fn default_cpus_never_exceed_the_host() {
         let mut s = session();
         s.max_cpus = 1.0;
-        assert_eq!(s.defaults().cpus, 1.0);
-        assert_eq!(s.defaults().memory_mb, DEFAULT_LIMITS.memory_mb);
+        assert_eq!(s.defaults(false).cpus, 1.0);
+        assert_eq!(s.defaults(true).cpus, 1.0);
+        assert_eq!(s.defaults(false).memory_mb, DEFAULT_LIMITS.memory_mb);
     }
 
     #[test]
@@ -1281,6 +1340,7 @@ mod tests {
         let d: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(d["parallel"], 4);
         assert_eq!(d["maxima"]["memory_mb"], 8192);
+        assert_eq!(d["browser_defaults"]["memory_mb"], 4096);
 
         drop(running);
         assert!(!scratch_root.exists());

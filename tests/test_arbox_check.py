@@ -45,6 +45,10 @@ class RequestTests(unittest.TestCase):
             {"op": "run", "argv": ["ls"], "scratch": "h1", "env": {"A": "1=2", "B": ""},
              "memory_mb": 512, "cpus": 0.5, "timeout_secs": 30},
         )
+        self.assertEqual(
+            self.request("run", "--scratch", "b1", "--browser", "--", "playwright", "test"),
+            {"op": "run", "argv": ["playwright", "test"], "scratch": "b1", "browser": True},
+        )
         # Without `--`, the first non-option word starts the command.
         self.assertEqual(self.request("run", "--scratch", "h1", "ls", "-la")["argv"], ["ls", "-la"])
         self.assertEqual(self.request("describe"), {"op": "describe"})
@@ -176,6 +180,8 @@ class EndToEndTests(unittest.TestCase):
             "workspace": "/w", "read_only": ["/r"], "scratch_root": "/s",
             "network": "none (own loopback only)",
             "defaults": {"memory_mb": 2048, "pids": 512, "cpus": 2.0, "timeout_secs": 600},
+            "browser_defaults": {"memory_mb": 4096, "pids": 2048, "cpus": 2.0, "timeout_secs": 600},
+            "browser_shm_size": "1g",
             "maxima": {"memory_mb": 8192, "pids": 4096, "cpus": 8.0, "timeout_secs": 3600},
             "parallel": 4, "fsize_bytes": 1 << 30, "tmp_size": "512m",
         }
@@ -186,6 +192,7 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn(b"network:     none (own loopback only)", out)
         self.assertIn(b"memory 2048 MiB, 512 processes, 2 CPUs, 600s, 1024 MiB per file", out)
+        self.assertIn(b"--browser:   memory 4096 MiB, 2048 processes, /dev/shm 1g", out)
 
     def test_without_a_runner_it_says_how_to_get_one(self):
         with patch.dict(os.environ, {}, clear=True), patch("sys.stderr", io.StringIO()) as err:

@@ -31,7 +31,7 @@ live sessions alone.
 ## Client
 
 ```
-arbox-check run --scratch ID [--cwd DIR] [--env NAME=VALUE]...
+arbox-check run --scratch ID [--cwd DIR] [--env NAME=VALUE]... [--browser]
                 [--memory-mb N] [--pids N] [--cpus N] [--timeout SECONDS] -- CMD [ARGS...]
 arbox-check describe
 ```
@@ -67,7 +67,8 @@ refused.
 Request fields: `op` (`run` or `describe`); for `run`, `argv` (non-empty),
 `scratch` (`^[a-z0-9][a-z0-9_-]{0,63}$`), and optionally `cwd` (absolute,
 no `.`/`..`, inside the workspace or the check's scratch), `env` (object;
-names `^[A-Z_][A-Z0-9_]*$`), `memory_mb`, `pids`, `cpus`, `timeout_secs`.
+names `^[A-Z_][A-Z0-9_]*$`), `memory_mb`, `pids`, `cpus`, `timeout_secs`,
+`browser` (bool).
 Unknown fields are rejected. The result carries `exit_code`, `timed_out`,
 `oom_killed`, and the `limits` the check ran under. Closing the connection
 before the result kills the check.
@@ -101,6 +102,19 @@ command, working directory, extra env, and limits:
 | time | 600 s | 3600 s |
 
 At most four checks run at once; further requests wait for a slot.
+
+## Browser checks
+
+`--browser` (`"browser": true`) is the same template with larger defaults —
+4096 MiB and 2048 processes, since Chromium and Firefox spawn many processes
+and threads — plus `--shm-size 1g`: Docker's 64 MB `/dev/shm` default crashes
+Chromium on any non-trivial page. Explicit limits still override the
+defaults, within the same maxima. The image already carries Playwright with
+Chromium and Firefox under `PLAYWRIGHT_BROWSERS_PATH`, so nothing is
+downloaded. Browsers run headless: no display socket reaches a check. A dev
+server the test starts listens on the check's own loopback, so the page under
+test, the browser, and the server all live and die with that one container,
+and its memory cap is a cgroup limit that covers all three.
 
 ## Threat model
 

@@ -784,6 +784,7 @@ built by the host `arbox` process from a fixed template:
 | Environment | the image's defaults, `HOME`, `LANG`, `CARGO_NET_OFFLINE=true`, `CARGO_TARGET_DIR`, and `--env NAME=VALUE`; nothing from the session or the host |
 | Privileges | your uid:gid, all capabilities dropped, `no-new-privileges` (the image's sudo cannot elevate) |
 | Limits | memory 2048 MiB, 512 processes, 2 CPUs, 600 s, 1 GiB per file by default; a request may raise them up to 8192 MiB, 4096 processes, the host's cores, and 3600 s |
+| `--browser` | 4096 MiB and 2048 processes by default, and a 1 GiB `/dev/shm`, for headless Chromium and Firefox from the image's Playwright |
 
 At most four checks run at once; more wait for a slot. Every check is a
 separate container with its own cgroup, PID namespace, `/tmp` and loopback,
@@ -806,8 +807,49 @@ Dependencies are not fetched: a check can use only what is already present,
 such as crates in the `~/.cargo` registry or an existing `node_modules`. Disk
 use in scratch is capped per file only.
 
+Browser tests run headless with `--browser`. A dev server the test starts
+listens on the check's own loopback, so server, browser, and page share that
+one container and its memory cap. A quick smoke test of both browsers and the
+loopback:
+
+```bash
+arbox-check run --scratch smoke --browser -- sh -c '
+  echo "<h1>ok</h1>" > page.html
+  python3 -m http.server 8000 --bind 127.0.0.1 >/dev/null 2>&1 &
+  sleep 1
+  playwright screenshot --browser chromium http://127.0.0.1:8000/page.html chromium.png &&
+  playwright screenshot --browser firefox http://127.0.0.1:8000/page.html firefox.png'
+ls "$ARBOX_CHECK_SCRATCH_ROOT/smoke"     # the two screenshots, read-only from the session
+```
+
 `--check-runner` is Linux-only. It errors out immediately on Windows and
 macOS. `arbox status` shows it on its `checks:` line.
+
+#### Recipe: Cloudflare's security-audit skill
+
+The [security-audit skill](https://github.com/cloudflare/security-audit-skill)
+executes target code (build probes, hunting checks, candidate validation)
+only inside a sandbox with no external network, an allowlisted environment,
+a read-only target and toolchain, scratch-only writes, and resource limits.
+Without one it keeps every lead that needs execution as `needs_validation`.
+`arbox-check` provides those controls:
+
+```bash
+mkdir -p ~/security-audit-skill
+arbox --check-runner --rw ~/security-audit-skill claude
+```
+
+- `--rw ~/security-audit-skill` keeps the skill's default output dir
+  (`~/security-audit-skill/<repo>/run-<N>`), which is not otherwise mounted
+  and would be lost when the container exits.
+- Tell the agent to run all target code with `arbox-check run`, and to read
+  `arbox-check describe` when the skill asks which sandbox controls exist.
+- Use each hunter's or verifier's agent id as its `--scratch` id. Its scratch
+  is `$ARBOX_CHECK_SCRATCH_ROOT/<id>/`, read-only from the session; the
+  skill's promotion step copies evidence from there into its own
+  `agents/<id>/artifacts/`. Input fixtures go in on stdin.
+- Parallel hunters cannot interfere: each check has its own container,
+  cgroup limits, `/tmp`, and loopback.
 
 ### Auth profiles (`--profile`)
 

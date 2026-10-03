@@ -71,6 +71,8 @@ def parse_args(argv):
     run.add_argument("--pids", type=int, metavar="N")
     run.add_argument("--cpus", type=float, metavar="N")
     run.add_argument("--timeout", type=int, metavar="SECONDS", dest="timeout_secs")
+    run.add_argument("--browser", action="store_true",
+                     help="browser test: more memory and processes, and a 1 GiB /dev/shm")
     run.add_argument("command", nargs=argparse.REMAINDER, help="the command, after --")
     sub.add_parser("describe", help="print the sandbox every check runs in")
     args = parser.parse_args(argv)
@@ -100,6 +102,8 @@ def build_request(args):
         value = getattr(args, field)
         if value is not None:
             request[field] = value
+    if args.browser:
+        request["browser"] = True
     return request
 
 
@@ -132,7 +136,7 @@ def report(result):
 
 
 def print_description(d):
-    defaults, maxima = d["defaults"], d["maxima"]
+    defaults, browser, maxima = d["defaults"], d["browser_defaults"], d["maxima"]
     lines = [
         "Each `arbox-check run` starts a fresh container from the session's image, removed when it ends:",
         f"  network:     {d['network']}",
@@ -148,6 +152,8 @@ def print_description(d):
         f"  limits:      memory {defaults['memory_mb']} MiB, {defaults['pids']} processes, "
         f"{defaults['cpus']:g} CPUs, {defaults['timeout_secs']}s, "
         f"{d['fsize_bytes'] // (1 << 20)} MiB per file",
+        f"  --browser:   memory {browser['memory_mb']} MiB, {browser['pids']} processes, "
+        f"/dev/shm {d['browser_shm_size']}; Playwright's Chromium and Firefox, headless",
         f"  maxima:      memory {maxima['memory_mb']} MiB, {maxima['pids']} processes, "
         f"{maxima['cpus']:g} CPUs, {maxima['timeout_secs']}s",
         f"  parallel:    {d['parallel']} checks at once; more queue",
