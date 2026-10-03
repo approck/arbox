@@ -116,6 +116,31 @@ server the test starts listens on the check's own loopback, so the page under
 test, the browser, and the server all live and die with that one container,
 and its memory cap is a cgroup limit that covers all three.
 
+## Verify
+
+`arbox-check verify [--browser]` tests the sandbox on this host rather than
+trusting the template: Docker version, kernel, cgroup setup and AppArmor all
+vary. It uses only the normal request path, so it tests what an audit gets:
+
+1. `describe`, which also returns the uid/gid and `env_names` — the image's
+   `ENV` names (`docker image inspect`), the runner-set names (`runner_env`,
+   shared with the template), and `HOSTNAME`;
+2. in the session: the checks root refuses writes with `EROFS`;
+3. a check running `arbox-check probe <expectations>` — an internal
+   subcommand, run from the image's own copy of this client, that inspects
+   the container from inside (network, mounts, scratch, secrets, sockets,
+   devices, env, capabilities, `no_new_privs`, seccomp, AppArmor, uid, sudo,
+   cgroup limits, `RLIMIT_FSIZE`, PID namespace) and prints JSON;
+4. checks that trip the limits: `sleep 30` under `--timeout 2` must be
+   reported timed out, 256 MiB under `--memory-mb 64` OOM-killed, and fewer
+   than 200 threads may start under `--pids 32`;
+5. with `--browser`: the probe again in a `--browser` check (adding a
+   `/dev/shm` size check), and both browsers screenshotting a page served on
+   the check's loopback.
+
+Each result is `PASS`, `FAIL`, or `SKIP` (the probe cannot apply on this
+host). Exit status: 0 with no failures, 1 otherwise, 125 without a runner.
+
 ## Threat model
 
 The socket is new host access: anything in the session container can use
@@ -133,6 +158,11 @@ scratch resolves in the check's own filesystem, where nothing else is
 mounted. The runner creates `<scratch>/home` without following an existing
 entry, and removes scratch without following links. Mount sources containing
 a comma are refused, since a comma would end the `--mount` value early.
+
+A socket file inside the workspace is reachable from a check: a read-only
+mount does not stop `connect()`. git's fsmonitor daemon, for one, keeps
+`.git/fsmonitor--daemon.ipc` there, leading to a host process. `verify`
+reports any it finds.
 
 The runner never runs a shell, caps frame size, and reports errors only to
 the client: it runs while the session's TUI owns the terminal.

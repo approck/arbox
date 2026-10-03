@@ -164,6 +164,11 @@ problem rather than validating around it:
 - symlinks *inside* any mount resolve in the check container's own
   filesystem, where nothing else is mounted.
 
+**Sockets inside the workspace** (e.g. git's fsmonitor daemon at
+`.git/fsmonitor--daemon.ipc`) stay reachable from a check: a read-only mount
+does not stop `connect()`. Not preventable without hiding parts of the
+workspace; `arbox-check verify` reports any it finds.
+
 **Parsing:** the runner is Rust, caps request size (e.g. 1 MiB), rejects
 unknown fields, and never invokes a shell.
 
@@ -233,6 +238,83 @@ As built, where it differs from the bullets below:
 - `--browser` limits and `--shm-size` in the template, with tests.
 - README section: the security-audit recipe below, and a browser smoke test.
 
+### Commit 3 — ✅ `arbox-check verify`
+
+One command that proves the sandbox is set up as designed on *this* host —
+Docker version, kernel, cgroup driver and AppArmor all vary — instead of the
+hand-run checklist under [Verification](#verification-developer-run-needs-docker).
+Run inside a session, or straight from the host:
+
+```bash
+arbox-check verify [--browser]                         # inside a --check-runner session
+arbox --check-runner run arbox-check verify --browser  # from the host, one line
+```
+
+It prints one `PASS` / `FAIL` / `SKIP` line per check and exits 0 only when
+nothing failed (1 on any failure, 125 when the runner is unreachable).
+
+**How:** `verify` asks the runner to `describe` the session (now including
+the uid/gid and the env names a check may carry), then starts real checks
+through the normal request path — no special runner mode, so it tests what
+an audit will actually get:
+
+1. **Session side**, in the session container: the runner answers; the
+   checks root is read-only (`EROFS`), which is what stops symlink swaps.
+2. **Probe check**: runs `arbox-check probe <expectations>`, a hidden
+   subcommand that inspects the check container from inside and reports JSON.
+3. **Enforcement checks**: limits are proven by tripping them, not by reading
+   config.
+4. **Browser check** (`--browser`): the README smoke test, both browsers.
+
+| Area | Probe | Pass when |
+|---|---|---|
+| Network | `/sys/class/net` | only `lo` |
+| | TCP to `1.1.1.1:443` and `[2606:4700:4700::1111]:443` | refused / unreachable |
+| | resolve `example.com` | fails |
+| | listen + connect on `127.0.0.1` | round-trips |
+| Filesystem | create a file in the workspace and each read-only mount | `EROFS` |
+| | create a file in `/usr/local`, `/etc`, `/var/tmp` | refused |
+| | create a file in scratch and `$HOME` | works |
+| | `/tmp` | writable, size = 512 MiB |
+| | list the checks root | only this check's scratch id |
+| Secrets | `~/.claude`, `~/.claude.json`, `~/.codex`, `~/.config/gh`, `~/.config/.wrangler`, `~/.gitconfig`, `~/.ssh`, `~/.gemini`, `~/.grok`, opencode dirs | absent |
+| Sockets | scan `/run`, `/tmp`, `/dev`, home (outside mounts), `<workspace>/.git` | no socket files; no runner or docker socket |
+| Devices | `/dev` | only Docker's default nodes |
+| Environment | every variable name | in image `ENV` ∪ runner-set ∪ `HOSTNAME`; none of the session's (`ANTHROPIC_API_KEY`, `WAYLAND_DISPLAY`, `ARBOX_CHECK_SOCKET`, …) |
+| Privileges | `/proc/self/status` | `CapEff`, `CapPrm`, `CapBnd` = 0; `NoNewPrivs` = 1; `Seccomp` = 2 |
+| | `/proc/self/attr/current` | AppArmor confined (SKIP if AppArmor is off) |
+| | uid | the session's, not 0 |
+| | `sudo -n true` | fails |
+| Limits (config) | cgroup v2 `memory.max`, `memory.swap.max`, `pids.max`, `cpu.max`; `RLIMIT_FSIZE` | match the request (SKIP if a file is absent) |
+| Isolation | `/proc` | PID 1 is Docker's init; only a handful of processes |
+| Limits (tripped) | `sleep 30` with `--timeout 2` | reported timed out |
+| | allocate 256 MiB with `--memory-mb 64` | reported OOM-killed |
+| | start 200 threads with `--pids 32` | fewer than 200 start |
+| Browser | `--browser` smoke test; `/dev/shm` size | both screenshots written; `/dev/shm` ≥ 1 GiB |
+
+A socket found inside the workspace (e.g. git's fsmonitor daemon at
+`.git/fsmonitor--daemon.ipc`) is a real finding: a read-only mount does not
+stop `connect()`, so a check could reach that host process. `verify` reports
+it as a failure, and the threat model gains a note.
+
+**Implementation:**
+
+- **Runner** — `describe` adds `uid`, `gid`, and `env_names` (the image's
+  `ENV` names from `docker image inspect`, the runner-set names, `HOSTNAME`).
+  The runner-set env moves into one function used by both `describe` and the
+  `docker run` template, so they cannot drift.
+- **Client** — the request/stream loop is factored into one `exchange()` used
+  by `run`, `describe`, and `verify`; `verify` and the hidden `probe`
+  subcommand are added. The probe runs inside the check from the image's own
+  `/usr/local/bin/arbox-check`, so nothing is shipped per run.
+- **Tests (no Docker)** — the probe's parsers (`/proc/self/status`,
+  `cpu.max`, sizes, device and env allowlists); `verify` end to end against a
+  fake runner, both all-pass and with a tripped limit not reported (exit 1);
+  Rust: `describe` carries `env_names` (fake `docker image inspect`).
+- **Docs** — README "Verifying the sandbox" under Sandboxed checks; the
+  section in `src/arbox-check.md`; the workspace-socket note in the threat
+  model.
+
 ## Usage (after both commits)
 
 ```bash
@@ -246,6 +328,9 @@ arbox --check-runner --rw ~/security-audit-skill claude
   by default, so a run would otherwise be lost on exit.
 
 ## Verification (developer-run; needs Docker)
+
+Superseded by `arbox --check-runner run arbox-check verify --browser`
+(Commit 3), which automates every item below except the `cargo test` one.
 
 - `arbox-check describe` lists all five controls.
 - A check cannot reach `1.1.1.1`, can bind and connect on loopback.

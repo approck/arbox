@@ -62,6 +62,10 @@ paths. The threat model and what's in/out of scope is documented in the
   `~/.config/opencode`, `~/.local/share/opencode`, `~/.gemini`,
   `~/.config/antigravity`, `~/.grok`, and the wrangler and gh config dirs
   under their own verbs or `--mount-<tool>`).
+- A check container under `--check-runner` connecting to a host process
+  through a socket file that lives inside the workspace (git's fsmonitor
+  daemon, for one): the workspace is mounted read-only, which does not stop
+  `connect()`. `arbox-check verify` reports such sockets.
 - Windows, clipboard access, and anything else a Wayland client can do
   through the Wayland socket mount; GPU access under `--gpu`, including the
   DRM driver attack surface and cross-process GPU memory leaks it brings, and

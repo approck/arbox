@@ -825,6 +825,43 @@ ls "$ARBOX_CHECK_SCRATCH_ROOT/smoke"     # the two screenshots, read-only from t
 `--check-runner` is Linux-only. It errors out immediately on Windows and
 macOS. `arbox status` shows it on its `checks:` line.
 
+#### Verifying the sandbox (`arbox-check verify`)
+
+`arbox-check verify` checks that the controls above actually hold on your
+host, by testing them rather than reading configuration. Docker version,
+kernel, cgroup setup and AppArmor all vary between hosts.
+
+```bash
+arbox --check-runner run arbox-check verify             # from the host, one line
+arbox --check-runner run arbox-check verify --browser   # also Chromium and Firefox
+arbox-check verify                                       # inside any --check-runner session
+```
+
+It first checks that the session sees the checks root read-only, then starts
+real checks through the normal request path:
+
+- A probe check that inspects itself:
+  - network: interfaces, outbound TCP, DNS, loopback;
+  - filesystem: the read-only mounts and root filesystem, writable scratch,
+    the `/tmp` size, other checks' scratch dirs;
+  - what must be absent: credentials and agent state, socket files, devices,
+    and any env var not on the expected list;
+  - privileges: capabilities, `no_new_privs`, seccomp, AppArmor, the uid,
+    `sudo`;
+  - limits: the cgroup values, `RLIMIT_FSIZE`, and its own PID namespace.
+- Checks that trip each limit: a 2-second timeout, a 64 MiB memory cap, a
+  32-process cap.
+- With `--browser`: a probe of a `--browser` check (including `/dev/shm`),
+  and a screenshot of a loopback page in both browsers.
+
+It prints one `PASS` / `FAIL` / `SKIP` line per check. The exit status is 0
+when nothing failed, 1 otherwise, and 125 when the session has no runner.
+`SKIP` means a probe does not apply on this host, for example with AppArmor
+off or swap accounting disabled. A socket file inside the workspace counts as
+a failure (for example git's fsmonitor daemon at `.git/fsmonitor--daemon.ipc`),
+because a read-only mount does not stop `connect()`: a check could reach that
+host process.
+
 #### Recipe: Cloudflare's security-audit skill
 
 The [security-audit skill](https://github.com/cloudflare/security-audit-skill)

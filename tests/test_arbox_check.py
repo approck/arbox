@@ -200,5 +200,178 @@ class EndToEndTests(unittest.TestCase):
         self.assertIn("--check-runner", err.getvalue())
 
 
+class ProbeHelperTests(unittest.TestCase):
+    def setUp(self):
+        (REPO / "TEMP").mkdir(exist_ok=True)
+        directory = tempfile.TemporaryDirectory(prefix="arbox-probe-", dir=REPO / "TEMP")
+        self.addCleanup(directory.cleanup)
+        self.root = directory.name
+
+    def test_parsers(self):
+        status = client.parse_status("Name:\tpython3\nCapEff:\t0000000000000000\nNoNewPrivs:\t1\n")
+        self.assertEqual(status["CapEff"], "0000000000000000")
+        self.assertEqual(status["NoNewPrivs"], "1")
+        self.assertEqual(client.parse_size("512m"), 512 << 20)
+        self.assertEqual(client.parse_size("1g"), 1 << 30)
+        self.assertEqual(client.parse_size("4096"), 4096)
+        self.assertEqual(client.parse_cpu_max("200000 100000"), 2.0)
+        self.assertEqual(client.parse_cpu_max("150000 100000"), 1.5)
+        self.assertIsNone(client.parse_cpu_max("max 100000"))
+
+    def test_write_refusal_reports_the_errno_and_leaves_nothing_behind(self):
+        self.assertIsNone(client.write_refusal(self.root))
+        self.assertEqual(os.listdir(self.root), [])
+        self.assertEqual(client.write_refusal(os.path.join(self.root, "missing")), "ENOENT")
+
+    def test_find_sockets_respects_skip_and_depth(self):
+        sub = os.path.join(self.root, "sub")
+        os.mkdir(sub)
+        path = os.path.join(sub, "s.sock")
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(path)
+            self.assertEqual(client.find_sockets([self.root]), [path])
+            self.assertEqual(client.find_sockets([self.root], skip={sub}), [])
+            self.assertEqual(client.find_sockets([self.root], max_depth=0), [])
+            self.assertEqual(client.find_sockets([os.path.join(self.root, "missing")]), [])
+
+    def test_a_broken_probe_fails_without_hiding_the_rest(self):
+        def broken(expect):
+            yield "first", True, "fine"
+            raise OSError("boom")
+
+        def later(expect):
+            yield "skipped one", None, "not on this host"
+            yield "failed one", False, "detail"
+
+        with patch.object(client, "PROBES", (broken, later)):
+            results = client.probe({})
+        self.assertEqual([(r["name"], r["status"]) for r in results], [
+            ("first", "pass"), ("broken", "fail"), ("skipped one", "skip"), ("failed one", "fail"),
+        ])
+        self.assertIn("boom", results[1]["detail"])
+
+
+DESCRIPTION = {
+    "uid": 1000, "gid": 1000, "env_names": ["HOME", "PATH"],
+    "workspace": "/w", "read_only": ["/r"], "scratch_root": "/s",
+    "network": "none (own loopback only)",
+    "defaults": {"memory_mb": 2048, "pids": 512, "cpus": 2.0, "timeout_secs": 600},
+    "browser_defaults": {"memory_mb": 4096, "pids": 2048, "cpus": 2.0, "timeout_secs": 600},
+    "browser_shm_size": "1g",
+    "maxima": {"memory_mb": 8192, "pids": 4096, "cpus": 8.0, "timeout_secs": 3600},
+    "parallel": 4, "fsize_bytes": 1 << 30, "tmp_size": "512m",
+}
+
+
+class VerifyTests(unittest.TestCase):
+    """`verify` against a fake runner that answers every request it makes."""
+
+    def setUp(self):
+        (REPO / "TEMP").mkdir(exist_ok=True)
+        directory = tempfile.TemporaryDirectory(prefix="arbox-verify-", dir=REPO / "TEMP")
+        self.addCleanup(directory.cleanup)
+        self.path = os.path.join(directory.name, "runner.sock")
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(self.server.close)
+        self.server.bind(self.path)
+        self.server.listen(8)
+        self.requests = []
+        self.timeout_reported = True
+        thread = threading.Thread(target=self.serve, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        # Wakes the blocked accept() so the thread ends with the test; later
+        # tests fork, and a lingering thread makes that unsafe.
+        self.addCleanup(self.server.shutdown, socket.SHUT_RDWR)
+
+    def serve(self):
+        while True:
+            try:
+                conn, _ = self.server.accept()
+            except OSError:
+                return
+            with conn:
+                _, body = client.read_frame(conn)
+                request = json.loads(body)
+                self.requests.append(request)
+                while request["op"] == "run" and client.read_frame(conn)[0] != client.STDIN_END:
+                    pass
+                for kind, payload in self.answer(request):
+                    client.write_frame(conn, kind, payload)
+
+    def answer(self, request):
+        def result(**fields):
+            return client.RESULT, json.dumps({"exit_code": 0, "timed_out": False,
+                                              "oom_killed": False, "limits": {}, **fields}).encode()
+        if request["op"] == "describe":
+            return [(client.RESULT, json.dumps(DESCRIPTION).encode())]
+        argv = request["argv"]
+        if argv[:2] == ["arbox-check", "probe"]:
+            report = [
+                {"name": "network: only the loopback interface", "status": "pass", "detail": "lo"},
+                {"name": "limits: no swap", "status": "skip", "detail": "no cgroup v2 memory.swap.max"},
+            ]
+            return [(client.STDOUT, json.dumps(report).encode()), result()]
+        if argv[0] == "sleep":
+            return [result(exit_code=137, timed_out=self.timeout_reported)]
+        if "memory_mb" in request:
+            return [result(exit_code=137, oom_killed=True)]
+        return [(client.STDOUT, b"30\n"), result()]
+
+    def verify(self, *argv):
+        out = io.StringIO()
+        with (
+            patch.dict(os.environ, {client.SOCKET_ENV: self.path}),
+            patch.object(client, "write_refusal", return_value="EROFS"),
+            patch("sys.stdout", out),
+        ):
+            code = client.main(["verify", *argv])
+        return code, out.getvalue()
+
+    def test_all_controls_hold(self):
+        code, out = self.verify()
+        self.assertEqual(code, 0, out)
+        for line in (
+            "PASS  runner: answers on the session socket",
+            "PASS  session: the checks root is read-only  (EROFS)",
+            "PASS  network: only the loopback interface  (lo)",
+            "SKIP  limits: no swap  (no cgroup v2 memory.swap.max)",
+            "PASS  limits: a timeout kills the check",
+            "PASS  limits: the memory cap kills the check",
+            "PASS  limits: the process cap stops new processes  (30 of 200 threads started",
+            "arbox-check verify: 6 passed, 0 failed, 1 skipped",
+        ):
+            self.assertIn(line, out)
+        probe = json.loads(self.requests[1]["argv"][2])
+        self.assertEqual(probe["scratch_id"], "arbox-verify")
+        self.assertEqual(probe["tmp_bytes"], 512 << 20)
+        self.assertEqual(probe["limits"], DESCRIPTION["defaults"])
+        self.assertEqual(probe["env_names"], ["HOME", "PATH"])
+        sleeps = [r for r in self.requests if r.get("argv", [None])[0] == "sleep"]
+        self.assertEqual([r["timeout_secs"] for r in sleeps], [2])
+
+    def test_a_limit_that_does_not_trip_fails_the_run(self):
+        self.timeout_reported = False
+        code, out = self.verify()
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL  limits: a timeout kills the check", out)
+        self.assertIn("1 failed", out)
+
+    def test_browser_mode_probes_a_browser_check(self):
+        code, out = self.verify("--browser")
+        # The fake runner writes no screenshots, so that one check fails.
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL  browser: Chromium and Firefox render a loopback page", out)
+        browser = [r for r in self.requests if r.get("browser")]
+        probe = json.loads(browser[0]["argv"][2])
+        self.assertEqual(probe["shm_bytes"], 1 << 30)
+        self.assertEqual(probe["limits"], DESCRIPTION["browser_defaults"])
+        self.assertEqual(browser[1]["scratch"], "arbox-verify-browser")
+
+    def test_an_unreachable_runner_is_125(self):
+        with patch.dict(os.environ, {}, clear=True), patch("sys.stderr", io.StringIO()):
+            self.assertEqual(client.main(["verify"]), 125)
+
+
 if __name__ == "__main__":
     unittest.main()

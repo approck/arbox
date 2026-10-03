@@ -177,6 +177,10 @@ struct CheckResult {
 
 #[derive(Serialize)]
 struct Description<'a> {
+    uid: u32,
+    gid: u32,
+    /// Every env var name a check may carry when its request adds none.
+    env_names: Vec<String>,
     workspace: &'a Path,
     read_only: &'a [PathBuf],
     scratch_root: &'a Path,
@@ -340,15 +344,8 @@ fn docker_run_args(s: &Session, name: &str, req: &CheckRequest) -> Vec<String> {
     }
     push(&["--mount", &bind(&scratch, false)]);
     push(&["--workdir", &req.cwd.display().to_string()]);
-    let scratch = scratch.display();
-    for env in [
-        format!("HOME={scratch}/home"),
-        "LANG=C.UTF-8".to_string(),
-        "CARGO_NET_OFFLINE=true".to_string(),
-        format!("CARGO_TARGET_DIR={scratch}/target"),
-        "ARBOX_CHECK=1".to_string(),
-    ] {
-        push(&["-e", &env]);
+    for (k, v) in runner_env(&scratch) {
+        push(&["-e", &format!("{k}={v}")]);
     }
     for (k, v) in &req.env {
         push(&["-e", &format!("{k}={v}")]);
@@ -358,8 +355,56 @@ fn docker_run_args(s: &Session, name: &str, req: &CheckRequest) -> Vec<String> {
     args
 }
 
-fn describe(s: &Session) -> Description<'_> {
-    Description {
+/// The env the runner sets in every check, on top of the image's `ENV`. One
+/// list for the template and for `describe`, so `arbox-check verify` checks
+/// against what checks really get.
+fn runner_env(scratch: &Path) -> [(&'static str, String); 5] {
+    let scratch = scratch.display();
+    [
+        ("HOME", format!("{scratch}/home")),
+        ("LANG", "C.UTF-8".to_string()),
+        ("CARGO_NET_OFFLINE", "true".to_string()),
+        ("CARGO_TARGET_DIR", format!("{scratch}/target")),
+        ("ARBOX_CHECK", "1".to_string()),
+    ]
+}
+
+/// The names of the image's `ENV` entries, as Docker will set them in every
+/// check.
+fn image_env_names(docker: &Path, tag: &str) -> Result<Vec<String>> {
+    let out = Command::new(docker)
+        .args(["image", "inspect", "--format", "{{json .Config.Env}}", tag])
+        .output()
+        .context("running `docker image inspect`")?;
+    if !out.status.success() {
+        bail!(
+            "`docker image inspect {tag}` failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let env: Vec<String> = serde_json::from_slice(&out.stdout)
+        .with_context(|| format!("parsing the env of image {tag}"))?;
+    Ok(env
+        .iter()
+        .map(|kv| {
+            kv.split_once('=')
+                .map_or(kv.as_str(), |(k, _)| k)
+                .to_string()
+        })
+        .collect())
+}
+
+fn describe(s: &Session) -> Result<Description<'_>> {
+    let mut env_names = image_env_names(&s.docker, &s.target.tag)?;
+    env_names.extend(runner_env(&s.scratch_root).map(|(k, _)| k.to_string()));
+    // Docker sets HOSTNAME in every container.
+    env_names.push("HOSTNAME".to_string());
+    env_names.sort();
+    env_names.dedup();
+    Ok(Description {
+        uid: s.target.uid,
+        gid: s.target.gid,
+        env_names,
         workspace: &s.target.workspace,
         read_only: &s.target.read_only,
         scratch_root: &s.scratch_root,
@@ -371,7 +416,7 @@ fn describe(s: &Session) -> Description<'_> {
         parallel: PARALLEL,
         fsize_bytes: FSIZE_BYTES,
         tmp_size: TMP_SIZE,
-    }
+    })
 }
 
 fn write_frame(w: &mut impl Write, kind: u8, payload: &[u8]) -> io::Result<()> {
@@ -703,9 +748,8 @@ fn serve(conn: UnixStream, shared: &Shared) {
     let out = FrameWriter(Arc::new(Mutex::new(conn)));
     let reply = match read_frame(&mut reader) {
         Ok(Some((FRAME_REQUEST, body))) => match parse_request(&body, &shared.session) {
-            Ok(Op::Describe) => {
-                serde_json::to_vec(&describe(&shared.session)).map_err(anyhow::Error::from)
-            }
+            Ok(Op::Describe) => describe(&shared.session)
+                .and_then(|d| serde_json::to_vec(&d).map_err(anyhow::Error::from)),
             Ok(Op::Run(req)) => run_check(shared, req, reader, &out)
                 .and_then(|r| serde_json::to_vec(&r).map_err(anyhow::Error::from)),
             Err(e) => Err(e),
@@ -1277,6 +1321,7 @@ mod tests {
              case \"$1\" in\n\
                run) echo ran; cat; echo oops >&2; exit 3 ;;\n\
                inspect) echo false ;;\n\
+               image) echo '[\"PATH=/usr/bin\",\"PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright\"]' ;;\n\
              esac\n",
         )
         .unwrap();
@@ -1341,6 +1386,20 @@ mod tests {
         assert_eq!(d["parallel"], 4);
         assert_eq!(d["maxima"]["memory_mb"], 8192);
         assert_eq!(d["browser_defaults"]["memory_mb"], 4096);
+        assert_eq!(d["uid"], 1000);
+        assert_eq!(
+            d["env_names"],
+            serde_json::json!([
+                "ARBOX_CHECK",
+                "CARGO_NET_OFFLINE",
+                "CARGO_TARGET_DIR",
+                "HOME",
+                "HOSTNAME",
+                "LANG",
+                "PATH",
+                "PLAYWRIGHT_BROWSERS_PATH"
+            ])
+        );
 
         drop(running);
         assert!(!scratch_root.exists());
