@@ -98,6 +98,7 @@ struct Cli {
     gpu: bool,
 
     /// Bind the host's ssh-agent socket ($SSH_AUTH_SOCK) into the container,
+    /// with ~/.ssh/known_hosts and ~/.ssh/config (both read-only),
     /// so git over SSH and plain ssh authenticate with the keys the agent
     /// holds. The keys themselves stay on the host; anything inside can ask
     /// the agent to sign for as long as the container runs. Off by default;

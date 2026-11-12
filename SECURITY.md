@@ -34,7 +34,9 @@ paths. The threat model and what's in/out of scope is documented in the
   mounts: the Wayland display socket (default-on, withheld with
   `--no-mount-wayland`), `/dev/dri` render nodes under `--gpu`, sound under
   `--audio` / `--voice`, USB serial under `--serial`, the ssh-agent socket
-  under `--ssh-agent`.
+  and `~/.ssh/known_hosts` / `~/.ssh/config` under `--ssh-agent`. Any other
+  file under `~/.ssh` reaching the container, or either of those two being
+  writable, is in scope.
 - Any of the opt-in ones reaching the container without its flag, the
   Wayland socket reaching it under `--no-mount-wayland`, or a `card*` node
   reaching it at all.

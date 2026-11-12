@@ -915,7 +915,10 @@ fn run(host: HostContext, argv: Vec<String>, opts: Opts, sel: &Selection) -> Res
         None => Some(detect_wayland(&host)).filter(|w| !w.is_empty()),
     };
     let gpu = opts.gpu.then(|| require_gpu(&host)).transpose()?;
-    let ssh_agent = opts.ssh_agent.then(require_ssh_agent).transpose()?;
+    let ssh_agent = opts
+        .ssh_agent
+        .then(|| require_ssh_agent(&host))
+        .transpose()?;
     if let Some(serial) = &serial {
         // stderr, so `arbox run foo | bar` pipelines stay clean.
         eprintln!("arbox: {}", serial.launch_note());
@@ -1148,8 +1151,9 @@ fn require_wayland(host: &HostContext) -> Result<WaylandAccess> {
 
 /// The host's ssh-agent socket, handed in under `--ssh-agent` so `git` over
 /// SSH and plain `ssh` can authenticate with the keys the agent holds. The
-/// private keys never enter the container: `~/.ssh` stays unmounted, and the
-/// agent only answers signing requests. Off by default all the same, because
+/// private keys never enter the container: of `~/.ssh` only `known_hosts`
+/// and `config` are mounted, both read-only, and the agent only
+/// answers signing requests. Off by default all the same, because
 /// a signature is as good as the key for as long as the container runs —
 /// anything inside can push to every SSH remote those keys unlock. The agent
 /// protocol also has no read-only mode: a client can add keys, and remove
@@ -1160,9 +1164,22 @@ fn require_wayland(host: &HostContext) -> Result<WaylandAccess> {
 /// reason: the directory around it (`$XDG_RUNTIME_DIR`, or ssh-agent's
 /// `/tmp/ssh-*`) holds other things that stay on the host. The agent accepts
 /// the connection because `--user` makes the peer uid match its own.
+///
+/// `known_hosts` is mounted so a non-interactive agent (no TTY to answer the
+/// prompt) doesn't fail with "Host key verification failed" on a host the
+/// user already trusts. Both files are read-only because each changes what
+/// the HOST's ssh does next: `config` can name a `ProxyCommand` that runs on
+/// the host, and a `known_hosts` line (`@cert-authority *`) can make the host
+/// trust an attacker's keys for every server. A host key accepted inside the
+/// container is therefore forgotten on exit. Each file is bound on its own —
+/// not the directory — so the private keys next to them stay on the host.
 pub struct SshAgentAccess {
     /// The agent socket on the host, bind-mounted at the same path.
     socket: Option<PathBuf>,
+    /// `~/.ssh/known_hosts`, when the host has one.
+    known_hosts: Option<PathBuf>,
+    /// `~/.ssh/config`, when the host has one.
+    config: Option<PathBuf>,
 }
 
 impl SshAgentAccess {
@@ -1178,14 +1195,30 @@ impl SshAgentAccess {
         cmd.arg("--mount")
             .arg(format!("type=bind,src={sock},dst={sock}"));
         cmd.arg("-e").arg(format!("SSH_AUTH_SOCK={sock}"));
+        if let Some(known_hosts) = self.known_hosts.as_ref().and_then(|p| p.to_str()) {
+            cmd.arg("--mount").arg(format!(
+                "type=bind,src={known_hosts},dst={known_hosts},readonly"
+            ));
+        }
+        if let Some(config) = self.config.as_ref().and_then(|p| p.to_str()) {
+            cmd.arg("--mount")
+                .arg(format!("type=bind,src={config},dst={config},readonly"));
+        }
     }
 
     /// One-line description for `arbox status`.
     pub fn summary(&self) -> String {
-        match &self.socket {
-            Some(s) => format!("agent socket {} (bound only with --ssh-agent)", s.display()),
-            None => "no ssh-agent detected on host".to_string(),
+        let Some(sock) = &self.socket else {
+            return "no ssh-agent detected on host".to_string();
+        };
+        let mut parts = vec![format!("agent socket {}", sock.display())];
+        if let Some(p) = &self.known_hosts {
+            parts.push(format!("{} (ro)", p.display()));
         }
+        if let Some(p) = &self.config {
+            parts.push(format!("{} (ro)", p.display()));
+        }
+        format!("{} (bound only with --ssh-agent)", parts.join(", "))
     }
 }
 
@@ -1202,19 +1235,32 @@ fn ssh_agent_socket_path(get: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Op
 /// Linux-only: Docker Desktop's Linux VM can't bind a host-side unix socket
 /// on Windows, and on macOS it would need Docker Desktop's own forwarded
 /// socket rather than the host's `$SSH_AUTH_SOCK`.
-pub fn detect_ssh_agent() -> SshAgentAccess {
+///
+/// A missing `known_hosts` or `config` is skipped, not an error: plenty of
+/// hosts have neither, and ssh works without them.
+pub fn detect_ssh_agent(host: &HostContext) -> SshAgentAccess {
     if !cfg!(target_os = "linux") {
-        return SshAgentAccess { socket: None };
+        return SshAgentAccess {
+            socket: None,
+            known_hosts: None,
+            config: None,
+        };
     }
     let socket = ssh_agent_socket_path(&|var| std::env::var_os(var)).filter(|p| p.exists());
-    SshAgentAccess { socket }
+    let ssh_dir = host.home.join(".ssh");
+    let file = |name: &str| Some(ssh_dir.join(name)).filter(|p| p.is_file());
+    SshAgentAccess {
+        socket,
+        known_hosts: file("known_hosts"),
+        config: file("config"),
+    }
 }
 
 /// `detect_ssh_agent`, but for the `--ssh-agent` path where finding nothing
 /// is a hard error — launching without the agent would just move the failure
 /// to the first `git push`.
-fn require_ssh_agent() -> Result<SshAgentAccess> {
-    let agent = detect_ssh_agent();
+fn require_ssh_agent(host: &HostContext) -> Result<SshAgentAccess> {
+    let agent = detect_ssh_agent(host);
     if agent.is_empty() {
         if cfg!(target_os = "linux") {
             bail!(
@@ -2956,12 +3002,44 @@ mod tests {
         assert_eq!(ssh_agent_socket_path(&|_| None), None);
     }
 
-    /// The docker flags are the contract: the socket at its own path and
-    /// SSH_AUTH_SOCK pointing at it, nothing from ~/.ssh.
+    /// The docker flags are the contract: the socket at its own path,
+    /// SSH_AUTH_SOCK pointing at it, known_hosts and config read-only, and
+    /// nothing else from ~/.ssh.
     #[test]
-    fn ssh_agent_apply_emits_socket_and_env() {
+    fn ssh_agent_apply_emits_socket_env_and_ssh_files() {
         let access = SshAgentAccess {
             socket: Some(PathBuf::from("/tmp/ssh-XXXXabcd/agent.1234")),
+            known_hosts: Some(PathBuf::from("/home/jason/.ssh/known_hosts")),
+            config: Some(PathBuf::from("/home/jason/.ssh/config")),
+        };
+        let mut cmd = Command::new("docker");
+        access.apply(&mut cmd);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "--mount",
+                "type=bind,src=/tmp/ssh-XXXXabcd/agent.1234,dst=/tmp/ssh-XXXXabcd/agent.1234",
+                "-e",
+                "SSH_AUTH_SOCK=/tmp/ssh-XXXXabcd/agent.1234",
+                "--mount",
+                "type=bind,src=/home/jason/.ssh/known_hosts,dst=/home/jason/.ssh/known_hosts,readonly",
+                "--mount",
+                "type=bind,src=/home/jason/.ssh/config,dst=/home/jason/.ssh/config,readonly",
+            ]
+        );
+    }
+
+    /// A host without known_hosts or config still gets the socket alone.
+    #[test]
+    fn ssh_agent_apply_skips_missing_ssh_files() {
+        let access = SshAgentAccess {
+            socket: Some(PathBuf::from("/tmp/ssh-XXXXabcd/agent.1234")),
+            known_hosts: None,
+            config: None,
         };
         let mut cmd = Command::new("docker");
         access.apply(&mut cmd);
@@ -2979,7 +3057,11 @@ mod tests {
             ]
         );
 
-        let none = SshAgentAccess { socket: None };
+        let none = SshAgentAccess {
+            socket: None,
+            known_hosts: Some(PathBuf::from("/home/jason/.ssh/known_hosts")),
+            config: Some(PathBuf::from("/home/jason/.ssh/config")),
+        };
         let mut cmd = Command::new("docker");
         none.apply(&mut cmd);
         assert_eq!(cmd.get_args().count(), 0);
@@ -2988,14 +3070,30 @@ mod tests {
 
     #[test]
     fn ssh_agent_summary_reports_empty_and_populated() {
-        let none = SshAgentAccess { socket: None };
+        let none = SshAgentAccess {
+            socket: None,
+            known_hosts: None,
+            config: None,
+        };
         assert_eq!(none.summary(), "no ssh-agent detected on host");
-        let some = SshAgentAccess {
+        let socket_only = SshAgentAccess {
             socket: Some(PathBuf::from("/run/user/1000/keyring/ssh")),
+            known_hosts: None,
+            config: None,
         };
         assert_eq!(
-            some.summary(),
+            socket_only.summary(),
             "agent socket /run/user/1000/keyring/ssh (bound only with --ssh-agent)"
+        );
+        let full = SshAgentAccess {
+            socket: Some(PathBuf::from("/run/user/1000/keyring/ssh")),
+            known_hosts: Some(PathBuf::from("/home/jason/.ssh/known_hosts")),
+            config: Some(PathBuf::from("/home/jason/.ssh/config")),
+        };
+        assert_eq!(
+            full.summary(),
+            "agent socket /run/user/1000/keyring/ssh, /home/jason/.ssh/known_hosts (ro), \
+             /home/jason/.ssh/config (ro) (bound only with --ssh-agent)"
         );
     }
 

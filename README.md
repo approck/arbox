@@ -130,12 +130,13 @@ or a process that you intentionally gave access to your mounted credentials.
   is plugged in — flashing a bricked firmware is a real outcome — so it stays
   opt-in and per-invocation. See [USB serial](#usb-serial---serial).
 - **Your ssh-agent is NOT reachable unless you pass `--ssh-agent`.** With the
-  flag, the agent socket named by `$SSH_AUTH_SOCK` is bind-mounted (just the
-  socket, not `~/.ssh`), so the private keys never enter the container, but
-  anything inside can have the agent sign with them — push to every SSH
-  remote they unlock — until the container exits. The agent protocol has no
-  read-only mode: a client can also add keys or remove every key the agent
-  holds. See [SSH agent](#ssh-agent---ssh-agent).
+  flag, the agent socket named by `$SSH_AUTH_SOCK` is bind-mounted, plus
+  `~/.ssh/known_hosts` and `~/.ssh/config`, both read-only — never the rest
+  of `~/.ssh` — so the private keys never enter the container, but anything
+  inside can have the agent sign with them — push to every SSH remote they
+  unlock — until the container exits. The agent protocol has no read-only
+  mode: a client can also add keys or remove every key the agent holds. See
+  [SSH agent](#ssh-agent---ssh-agent).
 - **Host UID/GID are mirrored** so files written from the container are owned
   by you on the host.
 - **The container uses host networking** (`--network host`) because coding
@@ -489,10 +490,11 @@ The compiler side is host work, because `~/.rustup` is mounted read-only:
 
 ### SSH agent (`--ssh-agent`)
 
-No SSH credential reaches the container by default: `~/.ssh` is never
-mounted. Pass `--ssh-agent` (before any launch verb) to bind the host's
-ssh-agent socket in, so `git` over SSH and plain `ssh` authenticate with the
-keys your agent already holds:
+No SSH credential reaches the container by default: nothing under `~/.ssh`
+is mounted. Pass `--ssh-agent` (before any launch verb) to bind the host's
+ssh-agent socket in, along with your `known_hosts` and `config`, so `git`
+over SSH and plain `ssh` authenticate with the keys your agent already holds
+and trust the hosts you already trust:
 
 ```bash
 arbox --ssh-agent bash                       # then: ssh-add -l && git push
@@ -503,6 +505,8 @@ arbox --ssh-agent run git fetch --all
 | Host thing                               | How it's passed |
 |------------------------------------------|-----------------|
 | Agent socket (`$SSH_AUTH_SOCK`, absolute paths only) | Bind-mounted at the same path, with `SSH_AUTH_SOCK` pointed at it. Works with OpenSSH's `ssh-agent`, gnome-keyring / gcr, and a forwarded agent (`ssh -A`) alike. |
+| `~/.ssh/known_hosts` | Bind-mounted read-only, so hosts you already trust are trusted inside. Skipped if missing. |
+| `~/.ssh/config` | Bind-mounted read-only, so `Host` aliases and per-host settings apply. Skipped if missing. |
 
 The private keys stay on the host; the container can only ask the agent to
 sign. That is still the full power of the key while the container runs, and
@@ -511,16 +515,25 @@ agent (`ssh-add -D`). For a narrower grant, load only the key you want into a
 separate agent and point `SSH_AUTH_SOCK` at it for that launch. An agent that
 confirms each use (`ssh-add -c`) prompts on the host as usual.
 
-`~/.ssh/known_hosts` and `~/.ssh/config` are not mounted either, so the first
-connection to a host asks you to accept its key, and the answer is forgotten
-on exit.
+Each file is bound on its own, not the `~/.ssh` directory, so private key
+files next to them stay on the host. Both are read-only because each
+changes what your host's ssh does next: a `ProxyCommand` or `Match exec`
+written to `config` would run on the host, and an `@cert-authority` line in
+`known_hosts` would make it trust an attacker's keys for every server.
+Accepting a new host key inside the container still connects (ssh warns
+`Failed to add the host to the list of known hosts`), but the key is
+forgotten on exit, and an agent with no TTY can't accept one at all: add new
+hosts on the host first (`ssh-keyscan HOST >> ~/.ssh/known_hosts`, or
+connect once). `Include` targets and `IdentityFile` paths named in `config`
+are not mounted: included files are missing inside, and key files are meant
+to be served by the agent instead.
 
 `--ssh-agent` fails immediately (before any image build) when
 `$SSH_AUTH_SOCK` is unset, relative, or names nothing. `arbox status` reports
 what it can see:
 
 ```
-ssh:     agent socket /run/user/1000/keyring/ssh (bound only with --ssh-agent)
+ssh:     agent socket /run/user/1000/keyring/ssh, /home/you/.ssh/known_hosts (ro), /home/you/.ssh/config (ro) (bound only with --ssh-agent)
 ```
 
 `--ssh-agent` is Linux-only. It errors out immediately on both Windows and
@@ -893,7 +906,8 @@ needed at all.
 `git push` over HTTPS works inside the box when your host `~/.gitconfig`
 (mounted read-only) names gh as the credential helper — what `gh auth setup-git`
 writes — and the config dir is mounted. SSH remotes are a separate matter:
-arbox mounts no SSH keys, and the agent socket only under `--ssh-agent` (see
+arbox mounts no SSH keys, and the agent socket (with `known_hosts` and
+`config`) only under `--ssh-agent` (see
 [SSH agent](#ssh-agent---ssh-agent)).
 
 The mount source follows gh's own resolution, so it is the same directory
@@ -996,7 +1010,8 @@ Files created inside the container will appear to be owned by UID/GID 1000 in th
    `--audio` / `--voice` adds the sound-server socket and/or `--device
    /dev/snd` (see [Audio](#audio---audio---voice)), `--serial` adds `--device` for each USB
    serial node (see [USB serial](#usb-serial---serial)), and `--ssh-agent`
-   adds the agent socket (see [SSH agent](#ssh-agent---ssh-agent)).
+   adds the agent socket plus `~/.ssh/known_hosts` and `~/.ssh/config`
+   read-only (see [SSH agent](#ssh-agent---ssh-agent)).
 
 ## Customization
 

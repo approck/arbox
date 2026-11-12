@@ -334,7 +334,10 @@ pub fn print_status(profile: Option<&str>, mounts: &crate::launch::MountOverride
         "gpu:     {}",
         crate::launch::detect_gpu(&nvidia).summary(&nvidia)
     );
-    println!("ssh:     {}", crate::launch::detect_ssh_agent().summary());
+    println!(
+        "ssh:     {}",
+        crate::launch::detect_ssh_agent(&host).summary()
+    );
     Ok(())
 }
 
