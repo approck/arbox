@@ -761,12 +761,99 @@ since Docker Desktop's VM has no DRM passthrough on either.
 
 `arbox --check-runner` lets the session run target code — builds, tests,
 fixtures — in a throwaway container per command, instead of in the session
-container that holds your agent's credentials:
+container that holds your agent's credentials.
+
+#### Why
+
+An agent has to run the code it works on, and running a project runs more
+than the project. `cargo test` executes every `build.rs` and proc macro in
+the dependency tree before it reaches a test; `npm test` runs whatever the
+package scripts say. In a plain `arbox claude` session all of that executes
+in the agent's own container, with everything the agent has:
+
+- **The agent's login.** `~/.claude` is mounted read-write.
+- **The network.** Host networking, so a stolen login can be sent anywhere.
+- **Write access to the workspace and `~/.cargo`.** Enough to plant
+  something that runs later, in the next build or in your host shell.
+
+That is the accepted trade-off for a project you trust. It is a poor one
+when you cannot vouch for the code: auditing someone else's repository,
+reviewing an external pull request, trying an unfamiliar dependency, or
+feeding a parser hostile fixtures. One malicious build script is enough.
+
+With `--check-runner` the agent stays where it is, and each command it hands
+to `arbox-check run` goes to a separate container that has none of the
+three: no network, no credentials, and nothing writable except its own
+scratch dir and a private `/tmp`. The code still builds and its tests still
+run; there is nothing for it to steal and nowhere to send it.
+
+The flag changes where target code runs, not what the agent can do. The
+agent keeps its login and the network, and it uses the runner only when told
+to. This protects against code that is executed, not against instructions
+the agent reads in the repository.
+
+#### Example: testing a repository you do not trust
+
+By hand first, from a shell in the sandbox:
+
+1. Start a session with the runner. arbox options go before the verb:
+
+   ```bash
+   cd ~/code/third-party-project
+   arbox --check-runner bash
+   ```
+
+2. Download the dependencies. Checks have no network, so whatever a build
+   needs must already be on disk:
+
+   ```bash
+   cargo fetch          # downloads into ~/.cargo; compiles nothing
+   ```
+
+3. Run the tests in a check:
+
+   ```bash
+   arbox-check run --scratch t1 --cwd "$PWD" -- cargo test
+   ```
+
+   Output streams back and the exit status is the command's own, as if it
+   had run in place. `--cwd` puts the check in the project; without it a
+   check starts in its scratch dir. The workspace is read-only, so build
+   output goes to the scratch dir, where `CARGO_TARGET_DIR` points.
+
+4. Read what the check wrote. The session sees every scratch dir read-only:
+
+   ```bash
+   ls "$ARBOX_CHECK_SCRATCH_ROOT/t1"
+   ```
+
+5. Try the walls. The first three fail, the last succeeds:
+
+   ```bash
+   arbox-check run --scratch t1 -- curl -sS -m 5 https://example.com   # no network
+   arbox-check run --scratch t1 -- ls ~/.claude                        # no credentials are mounted
+   arbox-check run --scratch t1 --cwd "$PWD" -- touch planted          # the workspace is read-only
+   arbox-check run --scratch t1 -- touch kept                          # the scratch dir is writable
+   ```
+
+   [`arbox-check verify`](#verifying-the-sandbox-arbox-check-verify) runs
+   these tests and many more in one command.
+
+With an agent, start `arbox --check-runner claude` instead and tell it to use
+the runner; nothing makes it do so on its own. In the first prompt, for
+example:
+
+> Run every build, test, and script from this repository through
+> `arbox-check run --scratch <id> --cwd <dir> -- <command>`, never directly.
+> Fetch dependencies first; checks have no network. `arbox-check describe`
+> lists what the sandbox allows.
+
+#### The check container
 
 ```bash
 arbox --check-runner claude
 # inside, the agent (or you) runs:
-arbox-check run --scratch h1 -- cargo test
+arbox-check run --scratch h1 --cwd "$PWD" -- cargo test
 arbox-check run --scratch h1 --cwd "$PWD/crates/core" --timeout 120 -- cargo test parser
 printf 'fixture' | arbox-check run --scratch h2 -- sh -c 'cat > input && ./parse input'
 arbox-check describe
@@ -780,6 +867,7 @@ built by the host `arbox` process from a fixed template:
 | Network | none (`--network none`; a private loopback only) |
 | Read-only | the workspace, an out-of-tree git common dir, `~/.rustup`, `~/.cargo`, the image's root filesystem |
 | Writable | the check's scratch dir `~/.arbox/checks/<session>/<id>/` (`HOME` is `<scratch>/home`, `CARGO_TARGET_DIR` is `<scratch>/target`) and a private 512 MiB `/tmp` |
+| Working directory | the check's scratch dir, or `--cwd DIR` for a directory inside the workspace or the scratch |
 | Not present | agent state and credentials, `~/.gitconfig`, the Wayland and audio sockets, devices, the runner socket |
 | Environment | the image's defaults, `HOME`, `LANG`, `CARGO_NET_OFFLINE=true`, `CARGO_TARGET_DIR`, and `--env NAME=VALUE`; nothing from the session or the host |
 | Privileges | your uid:gid, all capabilities dropped, `no-new-privileges` (the image's sudo cannot elevate) |
