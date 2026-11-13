@@ -28,6 +28,12 @@ on `docker run`). With the flag it also:
 pid is no longer running — what a killed session leaves behind — and leaves
 live sessions alone.
 
+`--check-ro PATH` (repeatable) adds a host directory to every check of the
+session, read-only at its own path. `launch::require_check_ro` resolves the
+paths before the image build and hands them to the runner in
+`Target::read_only`, next to the toolchain. The session container gets
+nothing from the flag, and no request can name a mount.
+
 ## Client
 
 ```
@@ -83,8 +89,9 @@ command, working directory, extra env, and limits:
 - `--cap-drop ALL` and `no-new-privileges`, which also stops the image's
   passwordless sudo from elevating;
 - the session uid:gid;
-- the workspace, an out-of-tree git common dir, `~/.rustup` and `~/.cargo`
-  read-only; the check's scratch dir read-write; nothing else — no agent
+- the workspace, an out-of-tree git common dir, `~/.rustup`, `~/.cargo`, and
+  any `--check-ro` dir read-only; the check's scratch dir read-write; nothing
+  else — no agent
   state, credentials, `~/.gitconfig`, Wayland or audio socket, devices, or
   runner socket;
 - env: the image's defaults plus `HOME=<scratch>/home`, `LANG`,
@@ -159,10 +166,22 @@ mounted. The runner creates `<scratch>/home` without following an existing
 entry, and removes scratch without following links. Mount sources containing
 a comma are refused, since a comma would end the `--mount` value early.
 
-A socket file inside the workspace is reachable from a check: a read-only
-mount does not stop `connect()`. git's fsmonitor daemon, for one, keeps
-`.git/fsmonitor--daemon.ipc` there, leading to a host process. `verify`
-reports any it finds.
+`--check-ro` dirs are further mount sources, so the same rule decides which
+are allowed. The host user names them on the command line and they are
+canonicalized once, before the session exists. One that lies inside a
+directory the session can write (the workspace, `~/.cargo`, a state mount, a
+`--rw` path) is refused: the session could rename it and leave a symlink in
+its place. A path equal to a session mount is fine, since a container cannot
+rename its own mount point. The home directory, anything containing it, and
+every credential or agent-state path arbox knows (`launch::credential_paths`)
+are refused as well, because target code reads whatever is mounted. That list
+cannot know every secret on a host; what a `--check-ro` dir exposes is the
+host user's decision.
+
+A socket file inside the workspace or another read-only mount is reachable
+from a check: a read-only mount does not stop `connect()`. git's fsmonitor
+daemon, for one, keeps `.git/fsmonitor--daemon.ipc` there, leading to a host
+process. `verify` searches every read-only mount and reports any it finds.
 
 The runner never runs a shell, caps frame size, and reports errors only to
 the client: it runs while the session's TUI owns the terminal.

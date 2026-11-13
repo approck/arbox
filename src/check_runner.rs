@@ -89,7 +89,7 @@ pub struct Target {
     /// The git workspace, mounted read-only in every check.
     pub workspace: PathBuf,
     /// Further read-only mounts: an out-of-tree git common dir, the host's
-    /// `~/.rustup` and `~/.cargo`.
+    /// `~/.rustup` and `~/.cargo`, and the `--check-ro` dirs.
     pub read_only: Vec<PathBuf>,
 }
 
@@ -281,6 +281,12 @@ fn within(name: &str, value: Option<u64>, default: u64, max: u64) -> Result<u64>
         Some(v) if v > max => bail!("{name} {v} exceeds the session maximum {max}"),
         Some(v) => Ok(v),
     }
+}
+
+/// Whether `p` can be a `--mount` source. A comma would end the `--mount`
+/// value early and let the rest of the path be read as mount options.
+pub fn mountable(p: &Path) -> bool {
+    p.to_str().is_some_and(|s| !s.contains(','))
 }
 
 /// The security-audit skill's agent-id rule. Lowercase only, so two ids can
@@ -638,9 +644,7 @@ impl Prepared {
             .into_iter()
             .chain(&target.read_only);
         for p in mounts {
-            // A comma would end the `--mount` value early and let the rest of
-            // the path be read as mount options.
-            if p.to_str().is_none_or(|s| s.contains(',')) {
+            if !mountable(p) {
                 bail!(
                     "--check-runner: cannot mount {} (not UTF-8, or contains a comma)",
                     p.display()
@@ -1217,6 +1221,35 @@ mod tests {
                 "--nocapture",
             ]
         );
+    }
+
+    /// A `--check-ro` dir is one more `read_only` entry: bound read-only at
+    /// its own path, after the toolchain and before the check's scratch.
+    #[test]
+    fn check_ro_dirs_are_bound_read_only_at_their_own_path() {
+        let mut s = session();
+        s.target
+            .read_only
+            .push(PathBuf::from("/home/jason/.local/share/approck"));
+        let req = run_op(r#"{"op":"run","argv":["ls"],"scratch":"h1"}"#).unwrap();
+        let args = docker_run_args(&s, "c", &req);
+        let mounts: Vec<&str> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "--mount")
+            .map(|pair| pair[1].as_str())
+            .collect();
+        assert_eq!(
+            mounts,
+            [
+                "type=bind,src=/home/jason/code/app,dst=/home/jason/code/app,readonly",
+                "type=bind,src=/home/jason/.rustup,dst=/home/jason/.rustup,readonly",
+                "type=bind,src=/home/jason/.cargo,dst=/home/jason/.cargo,readonly",
+                "type=bind,src=/home/jason/.local/share/approck,dst=/home/jason/.local/share/approck,readonly",
+                "type=bind,src=/home/jason/.arbox/checks/4242-0000beef/h1,dst=/home/jason/.arbox/checks/4242-0000beef/h1",
+            ]
+        );
+        assert!(mountable(Path::new("/home/jason/.local/share/approck")));
+        assert!(!mountable(Path::new("/opt/a,readonly=false")));
     }
 
     /// A browser check is the same template plus a real `/dev/shm`, with

@@ -45,6 +45,9 @@ paths. The threat model and what's in/out of scope is documented in the
   [src/arbox-check.md](src/arbox-check.md) — a network, a mount, a device, a
   capability, another image, writes outside the check's own scratch dir — or
   the runner socket reaching a container launched without the flag.
+- Under `--check-ro`: a path reaching a check although it is the home
+  directory, a credential or agent-state path, or a path the session can
+  write; or any further host directory reaching a check without the flag.
 - Code execution on the host triggered by something that should run only
   inside the container, such as a malicious build script.
 - Privilege escalation on the host that the tool's design enables.
@@ -66,6 +69,9 @@ paths. The threat model and what's in/out of scope is documented in the
   through a socket file that lives inside the workspace (git's fsmonitor
   daemon, for one): the workspace is mounted read-only, which does not stop
   `connect()`. `arbox-check verify` reports such sockets.
+- Target code in a check reading a directory the host user named with
+  `--check-ro`, or connecting to a socket file inside it. Naming the
+  directory is the grant.
 - Windows, clipboard access, and anything else a Wayland client can do
   through the Wayland socket mount; GPU access under `--gpu`, including the
   DRM driver attack surface and cross-process GPU memory leaks it brings, and

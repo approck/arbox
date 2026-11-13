@@ -122,6 +122,14 @@ struct Cli {
     #[arg(long = "keep-scratch-dirs", requires = "check_runner")]
     keep_scratch_dirs: bool,
 
+    /// Also mount HOST_PATH read-only in every check of a --check-runner
+    /// session (repeatable). For what a check needs beyond the workspace and
+    /// the Rust toolchain, such as a tool's downloaded runtimes. Target code
+    /// can read everything under it, so the home directory, credential and
+    /// agent-state paths, and paths the session can write are refused.
+    #[arg(long = "check-ro", value_name = "PATH", requires = "check_runner")]
+    check_ro: Vec<PathBuf>,
+
     // Per-agent state mounts. Each agent verb mounts its OWN state and
     // nothing else; `graphify` mounts Claude's, since it drives claude; every
     // other verb (bash, run, playwright, deno) mounts none. So
@@ -528,6 +536,7 @@ fn main() -> ExitCode {
         ssh_agent: cli.ssh_agent,
         check_runner: cli.check_runner,
         keep_scratch_dirs: cli.keep_scratch_dirs,
+        check_ro: cli.check_ro,
         mounts,
     };
     warn_misplaced_options(&cli.cmd);
@@ -670,6 +679,25 @@ mod tests {
         assert!(Cli::try_parse_from(["arbox", "--keep-scratch-dirs", "claude"]).is_err());
         let cli = parse(&["--check-runner", "--keep-scratch-dirs", "claude"]);
         assert!(cli.check_runner && cli.keep_scratch_dirs);
+    }
+
+    /// `--check-ro` adds mounts to checks, so without a check runner it is a
+    /// usage error too. It repeats, like `--ro`.
+    #[test]
+    fn check_ro_needs_check_runner() {
+        assert!(Cli::try_parse_from(["arbox", "--check-ro", "/opt/tools", "claude"]).is_err());
+        let cli = parse(&[
+            "--check-runner",
+            "--check-ro",
+            "/opt/tools",
+            "--check-ro",
+            "/opt/data",
+            "claude",
+        ]);
+        assert_eq!(
+            cli.check_ro,
+            [PathBuf::from("/opt/tools"), PathBuf::from("/opt/data")]
+        );
     }
 
     /// Top-level help and the non-pass-through verbs keep clap's own help.

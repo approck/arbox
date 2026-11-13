@@ -91,6 +91,12 @@ RUN npm install -g \
 #     sqlite, postgres, zlib, lzma.
 #   - protobuf-compiler for tonic/prost.
 #   - Database CLI clients: psql, redis-cli, mysql, sqlite3.
+#   - Database servers: postgresql, redis-server. Nothing starts them. They
+#     are here so an `arbox-check` check, which has no network, can run a
+#     project's database on its own loopback (README, "Checking the
+#     browser"). postgresql-common is installed first so the sed can switch
+#     off `create_main_cluster` before the server package's post-install
+#     would create a system-wide cluster nobody uses.
 #   - gdb, strace and lsof for debugging.
 #   - Embedded / serial userspace: libudev-dev (espflash and anything on
 #     serialport-rs link libudev to enumerate ports), dfu-util (ESP32-S2/S3
@@ -153,12 +159,16 @@ RUN npm install -g \
 #     git-delta for readable diffs, shfmt beside shellcheck, envsubst
 #     (gettext-base) and bc for shell scripts, wayland-clipboard for image
 #     paste, python + uv (later) for PEP-723 scripts.
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends postgresql-common \
+ && sed -ri 's/#(create_main_cluster) .*$/\1 = false/' /etc/postgresql-common/createcluster.conf \
+ && apt-get install -y --no-install-recommends \
       build-essential pkg-config clang libclang-dev cmake mold ninja-build \
       just \
       libssl-dev libsqlite3-dev libpq-dev zlib1g-dev liblzma-dev \
       protobuf-compiler \
       postgresql-client redis-tools default-mysql-client sqlite3 \
+      postgresql redis-server \
       gdb strace lsof \
       libudev-dev dfu-util picocom \
       git git-lfs git-delta openssh-client \
@@ -185,6 +195,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # (and every agent) actually uses.
 RUN ln -s /usr/bin/fdfind /usr/local/bin/fd \
  && ln -s /usr/bin/batcat /usr/local/bin/bat
+
+# Debian keeps the PostgreSQL server tools in a versioned directory, off PATH,
+# behind cluster wrappers meant for one system-wide server. A check starts its
+# own server as the session user, so link the three tools that takes. The glob
+# keeps the major version out of this file: it follows the Ubuntu release.
+RUN ln -s /usr/lib/postgresql/*/bin/initdb \
+          /usr/lib/postgresql/*/bin/pg_ctl \
+          /usr/lib/postgresql/*/bin/postgres \
+          /usr/local/bin/
 
 # Route ALSA's "default" device through PulseAudio, so callers that only speak
 # ALSA (aplay/arecord, chromium) reach the sound-server socket `arbox --audio`

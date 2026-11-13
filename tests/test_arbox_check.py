@@ -234,6 +234,24 @@ class ProbeHelperTests(unittest.TestCase):
             self.assertEqual(client.find_sockets([self.root], max_depth=0), [])
             self.assertEqual(client.find_sockets([os.path.join(self.root, "missing")]), [])
 
+    def test_a_socket_in_a_read_only_mount_is_reported(self):
+        tools = os.path.join(self.root, "tools")
+        os.mkdir(tools)
+        path = os.path.join(tools, "daemon.sock")
+        expect = {
+            "workspace": os.path.join(self.root, "workspace"),
+            "scratch_root": os.path.join(self.root, "scratch"),
+            "read_only": [tools],
+        }
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(path)
+            # The home walk is the host's own; this is about the mounts.
+            with patch.object(client, "user_home", return_value=None):
+                [(name, ok, detail)] = list(client.probe_sockets(expect))
+        self.assertEqual(name, "sockets: none reachable")
+        self.assertFalse(ok)
+        self.assertIn(path, detail)
+
     def test_a_broken_probe_fails_without_hiding_the_rest(self):
         def broken(expect):
             yield "first", True, "fine"

@@ -433,9 +433,12 @@ def probe_sockets(expect):
     home = user_home()
     roots = ["/run", "/tmp", "/dev"] + ([home] if home else [])
     found = find_sockets(roots, skip=mounts)
-    # git's fsmonitor daemon keeps its socket at the top of .git; a read-only
-    # mount does not stop connect(), so it would lead to a host process.
+    # A read-only mount does not stop connect(), so a socket file in one leads
+    # to a host process. git's fsmonitor daemon keeps its socket at the top of
+    # .git; the other read-only mounts (an out-of-tree git dir, the toolchain,
+    # --check-ro dirs) are searched to the usual depth.
     found += find_sockets([os.path.join(expect["workspace"], ".git")], max_depth=1)
+    found += find_sockets(expect["read_only"])
     yield "sockets: none reachable", not found, ", ".join(found) or "none found"
 
 

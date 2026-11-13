@@ -278,7 +278,7 @@ an audit will actually get:
 | | `/tmp` | writable, size = 512 MiB |
 | | list the checks root | only this check's scratch id |
 | Secrets | `~/.claude`, `~/.claude.json`, `~/.codex`, `~/.config/gh`, `~/.config/.wrangler`, `~/.gitconfig`, `~/.ssh`, `~/.gemini`, `~/.grok`, opencode dirs | absent |
-| Sockets | scan `/run`, `/tmp`, `/dev`, home (outside mounts), `<workspace>/.git` | no socket files; no runner or docker socket |
+| Sockets | scan `/run`, `/tmp`, `/dev`, home (outside mounts), `<workspace>/.git`, every read-only mount | no socket files; no runner or docker socket |
 | Devices | `/dev` | only Docker's default nodes |
 | Environment | every variable name | in image `ENV` ∪ runner-set ∪ `HOSTNAME`; none of the session's (`ANTHROPIC_API_KEY`, `WAYLAND_DISPLAY`, `ARBOX_CHECK_SOCKET`, …) |
 | Privileges | `/proc/self/status` | `CapEff`, `CapPrm`, `CapBnd` = 0; `NoNewPrivs` = 1; `Seccomp` = 2 |
