@@ -77,6 +77,7 @@ host Docker daemon
 | `scratch` id | `^[a-z0-9][a-z0-9_-]{0,63}$` (the skill's agent-id rule); the runner maps it to its own dir |
 | `cwd` | absolute path without `.`/`..` inside the scratch dir or the workspace (default: the scratch dir); resolved inside the check container |
 | `env` | names `^[A-Z_][A-Z0-9_]*$`, values free; nothing is copied from the host |
+| `hosts` | at most 32 lowercase DNS names; each resolves to the check's own loopback (`--add-host NAME:127.0.0.1`), never to an address the request names |
 | limits | may lower, never raise, the session maxima |
 | `browser` | bool, see [Browser mode](#browser-mode) |
 | stdin | streamed — how the agent hands fixtures to a check, since it cannot write into check scratch |
@@ -278,6 +279,7 @@ an audit will actually get:
 | | `/tmp` | writable, size = 512 MiB |
 | | list the checks root | only this check's scratch id |
 | Secrets | `~/.claude`, `~/.claude.json`, `~/.codex`, `~/.config/gh`, `~/.config/.wrangler`, `~/.gitconfig`, `~/.ssh`, `~/.gemini`, `~/.grok`, opencode dirs | absent |
+| | `~/.arbox` | holds only the directories down to the checks root (the scratch mount creates them) |
 | Sockets | scan `/run`, `/tmp`, `/dev`, home (outside mounts), `<workspace>/.git`, every read-only mount | no socket files; no runner or docker socket |
 | Devices | `/dev` | only Docker's default nodes |
 | Environment | every variable name | in image `ENV` ∪ runner-set ∪ `HOSTNAME`; none of the session's (`ANTHROPIC_API_KEY`, `WAYLAND_DISPLAY`, `ARBOX_CHECK_SOCKET`, …) |

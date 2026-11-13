@@ -867,6 +867,7 @@ built by the host `arbox` process from a fixed template:
 | | |
 |---|---|
 | Network | none (`--network none`; a private loopback only) |
+| Host names | none resolve: there is no DNS. `--host NAME` maps a name to the check's own loopback |
 | Read-only | the workspace, an out-of-tree git common dir, `~/.rustup`, `~/.cargo`, any `--check-ro` dir, the image's root filesystem |
 | Writable | the check's scratch dir `~/.arbox/checks/<session>/<id>/` (`HOME` is `<scratch>/home`, `CARGO_TARGET_DIR` is `<scratch>/target`) and a private 512 MiB `/tmp` |
 | Working directory | the check's scratch dir, or `--cwd DIR` for a directory inside the workspace or the scratch |
@@ -1004,10 +1005,14 @@ What usually stops a project from starting in a check:
   with `--env NAME=VALUE`.
 - **Another service.** A database or backend has to start in the same
   check: there is no network to reach one elsewhere, and no Docker to start
-  one as a container. The image carries the PostgreSQL and Redis servers
-  for this (`initdb`, `pg_ctl`, `postgres`, `redis-server`). Keep the data
-  directory in scratch, so the load runs once per `--scratch` id, and listen
-  on `127.0.0.1` only.
+  one as a container. The image carries PostgreSQL 17 with pgvector, Redis,
+  and RustFS for this (`initdb`, `pg_ctl`, `postgres`, `redis-server`,
+  `rustfs`). Keep the data directory in scratch, so the load runs once per
+  `--scratch` id, and listen on `127.0.0.1` only.
+- **A host name.** A check has no DNS, so a server that has to be reached by
+  name, such as the host its TLS certificate is issued for, does not resolve.
+  `--host NAME` (repeatable) maps the name to the check's own loopback:
+  `arbox-check run --host app.example.test ...`.
 
 With an agent, the same as one prompt:
 
@@ -1413,8 +1418,8 @@ Files created inside the container will appear to be owned by UID/GID 1000 in th
    holding the browsers' shared libraries, then pinned Node. The
    main apt set (build tools, database clients and servers, serial, audio
    and Wayland/Mesa GUI userspace, fonts, agent ergonomics) and
-   the pinned uv, deno, bun, pnpm, wrangler, gh, and graphify installs all
-   come after (architecture chosen from BuildKit's
+   the pinned uv, deno, bun, pnpm, wrangler, gh, graphify, and RustFS
+   installs all come after (architecture chosen from BuildKit's
    `TARGETARCH`), so adding a package or bumping a tool leaves the browsers
    cached. Below that it bakes in the coding agents, mirrors the host
    user/group, and orders `PATH` so `/usr/local/bin` (the baked agents) wins

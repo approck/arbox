@@ -8,7 +8,7 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -78,6 +78,8 @@ const BROWSER_SHM_SIZE: &str = "1g";
 const MAX_MEMORY_MB: u64 = 8192;
 const MAX_PIDS: u64 = 4096;
 const MAX_TIMEOUT_SECS: u64 = 3600;
+/// Host names one request may map to the check's loopback.
+const MAX_HOSTS: usize = 32;
 
 /// What the session container side of the runner needs to know about where
 /// things live. Fixed for the session; no request can change any of it.
@@ -136,6 +138,8 @@ struct CheckRequest {
     scratch_id: String,
     cwd: PathBuf,
     env: BTreeMap<String, String>,
+    /// Names that resolve to the check's own loopback.
+    hosts: BTreeSet<String>,
     limits: Limits,
     browser: bool,
 }
@@ -158,6 +162,8 @@ struct WireRequest {
     cwd: Option<PathBuf>,
     #[serde(default)]
     env: BTreeMap<String, String>,
+    #[serde(default)]
+    hosts: Vec<String>,
     memory_mb: Option<u64>,
     pids: Option<u64>,
     cpus: Option<f64>,
@@ -247,6 +253,12 @@ fn validate(w: WireRequest, s: &Session) -> Result<CheckRequest> {
             bail!("env {name} must not contain NUL bytes");
         }
     }
+    if w.hosts.len() > MAX_HOSTS {
+        bail!("at most {MAX_HOSTS} hosts per check");
+    }
+    if let Some(bad) = w.hosts.iter().find(|h| !valid_host_name(h)) {
+        bail!("host {bad:?} must be a lowercase DNS name: letters, digits, hyphens, dots");
+    }
     let (d, m) = (s.defaults(w.browser), s.maxima());
     let limits = Limits {
         memory_mb: within("memory_mb", w.memory_mb, d.memory_mb, m.memory_mb)?,
@@ -269,6 +281,7 @@ fn validate(w: WireRequest, s: &Session) -> Result<CheckRequest> {
         scratch_id,
         cwd,
         env: w.env,
+        hosts: w.hosts.into_iter().collect(),
         limits,
         browser: w.browser,
     })
@@ -281,6 +294,21 @@ fn within(name: &str, value: Option<u64>, default: u64, max: u64) -> Result<u64>
         Some(v) if v > max => bail!("{name} {v} exceeds the session maximum {max}"),
         Some(v) => Ok(v),
     }
+}
+
+/// A lowercase DNS name: dot-separated labels of letters, digits, and inner
+/// hyphens. Strict because the name is written into an `--add-host` value,
+/// where a colon would start the address.
+fn valid_host_name(name: &str) -> bool {
+    name.len() <= 253
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
 }
 
 /// Whether `p` can be a `--mount` source. A comma would end the `--mount`
@@ -325,6 +353,12 @@ fn docker_run_args(s: &Session, name: &str, req: &CheckRequest) -> Vec<String> {
     push(&["run", "-i", "--init", "--name", name]);
     push(&["--label", &format!("{SESSION_LABEL}={}", s.id)]);
     push(&["--network", "none", "--read-only"]);
+    // A check has no DNS. A server reached by name, as a TLS certificate's
+    // host name requires, needs that name in /etc/hosts. The address is
+    // always the check's own loopback; a request picks only the names.
+    for host in &req.hosts {
+        push(&["--add-host", &format!("{host}:127.0.0.1")]);
+    }
     // `no-new-privileges` also neuters the image's passwordless sudo: a
     // setuid binary cannot raise privileges under it.
     push(&["--cap-drop", "ALL", "--security-opt", "no-new-privileges"]);
@@ -1061,6 +1095,7 @@ mod tests {
                 scratch_id: "h1".to_string(),
                 cwd: PathBuf::from("/home/jason/.arbox/checks/4242-0000beef/h1"),
                 env: BTreeMap::new(),
+                hosts: BTreeSet::new(),
                 limits: DEFAULT_LIMITS,
                 browser: false,
             }
@@ -1106,6 +1141,26 @@ mod tests {
                 "env name",
             ),
             (
+                r#"{"op":"run","argv":["ls"],"scratch":"h1","hosts":["a:10.0.0.1"]}"#,
+                "lowercase DNS name",
+            ),
+            (
+                r#"{"op":"run","argv":["ls"],"scratch":"h1","hosts":["App.test"]}"#,
+                "lowercase DNS name",
+            ),
+            (
+                r#"{"op":"run","argv":["ls"],"scratch":"h1","hosts":["-a.test"]}"#,
+                "lowercase DNS name",
+            ),
+            (
+                r#"{"op":"run","argv":["ls"],"scratch":"h1","hosts":["a..test"]}"#,
+                "lowercase DNS name",
+            ),
+            (
+                r#"{"op":"run","argv":["ls"],"scratch":"h1","hosts":[""]}"#,
+                "lowercase DNS name",
+            ),
+            (
                 r#"{"op":"run","argv":["ls"],"scratch":"h1","memory_mb":8193}"#,
                 "exceeds",
             ),
@@ -1146,6 +1201,39 @@ mod tests {
         }
         assert!(valid_scratch_id(&"a".repeat(64)));
         assert!(!valid_scratch_id(&"a".repeat(65)));
+        let too_many: Vec<String> = (0..=MAX_HOSTS).map(|n| format!("\"h{n}.test\"")).collect();
+        let json = format!(
+            r#"{{"op":"run","argv":["ls"],"scratch":"h1","hosts":[{}]}}"#,
+            too_many.join(",")
+        );
+        let err = parse_request(json.as_bytes(), &session()).err().unwrap();
+        assert!(format!("{err:#}").contains("at most"), "{err:#}");
+    }
+
+    /// A request may name hosts, never addresses: each name goes into
+    /// `--add-host` with the check's own loopback, right after the network
+    /// flags, and nothing else about the template moves.
+    #[test]
+    fn hosts_resolve_to_the_checks_own_loopback() {
+        let plain = run_op(r#"{"op":"run","argv":["ls"],"scratch":"h1"}"#).unwrap();
+        let named = run_op(
+            r#"{"op":"run","argv":["ls"],"scratch":"h1",
+                "hosts":["s3.example.test","app.example.test","app.example.test"]}"#,
+        )
+        .unwrap();
+        let mut expected = docker_run_args(&session(), "c", &plain);
+        let after_network = expected.iter().position(|a| a == "--read-only").unwrap() + 1;
+        expected.splice(
+            after_network..after_network,
+            [
+                "--add-host",
+                "app.example.test:127.0.0.1",
+                "--add-host",
+                "s3.example.test:127.0.0.1",
+            ]
+            .map(String::from),
+        );
+        assert_eq!(docker_run_args(&session(), "c", &named), expected);
     }
 
     /// The docker argument list is the contract: no network, read-only root,

@@ -49,6 +49,10 @@ class RequestTests(unittest.TestCase):
             self.request("run", "--scratch", "b1", "--browser", "--", "playwright", "test"),
             {"op": "run", "argv": ["playwright", "test"], "scratch": "b1", "browser": True},
         )
+        self.assertEqual(
+            self.request("run", "--scratch", "w1", "--host", "app.test", "--host", "s3.test", "--", "ls"),
+            {"op": "run", "argv": ["ls"], "scratch": "w1", "hosts": ["app.test", "s3.test"]},
+        )
         # Without `--`, the first non-option word starts the command.
         self.assertEqual(self.request("run", "--scratch", "h1", "ls", "-la")["argv"], ["ls", "-la"])
         self.assertEqual(self.request("describe"), {"op": "describe"})
@@ -252,6 +256,31 @@ class ProbeHelperTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn(path, detail)
 
+    def test_arbox_dir_may_hold_only_the_way_to_the_checks_root(self):
+        home = os.path.join(self.root, "home")
+        root = os.path.join(home, ".arbox", "checks", "42-0000beef")
+        os.makedirs(os.path.join(root, "h1"))
+        expect = {"scratch_root": root}
+
+        def secrets():
+            with patch.object(client, "user_home", return_value=home):
+                [(_, ok, detail)] = list(client.probe_secrets(expect))
+            return ok, detail
+
+        # The scratch mount's own parents are not a leak.
+        self.assertEqual(secrets(), (True, "none present"))
+        # Anything else under ~/.arbox is: profiles hold credentials.
+        os.makedirs(os.path.join(home, ".arbox", "profiles", "work"))
+        self.assertEqual(secrets(), (False, ".arbox"))
+        os.rmdir(os.path.join(home, ".arbox", "profiles", "work"))
+        os.rmdir(os.path.join(home, ".arbox", "profiles"))
+        # Another session's checks root beside this one counts too.
+        os.makedirs(os.path.join(home, ".arbox", "checks", "43-0000cafe"))
+        self.assertEqual(secrets(), (False, ".arbox"))
+        os.rmdir(os.path.join(home, ".arbox", "checks", "43-0000cafe"))
+        os.mkdir(os.path.join(home, ".ssh"))
+        self.assertEqual(secrets(), (False, ".ssh"))
+
     def test_a_broken_probe_fails_without_hiding_the_rest(self):
         def broken(expect):
             yield "first", True, "fine"
@@ -295,6 +324,7 @@ class VerifyTests(unittest.TestCase):
         self.server.listen(8)
         self.requests = []
         self.timeout_reported = True
+        self.resolved = b"127.0.0.1\n"
         thread = threading.Thread(target=self.serve, daemon=True)
         thread.start()
         self.addCleanup(thread.join, 5)
@@ -334,6 +364,8 @@ class VerifyTests(unittest.TestCase):
             return [result(exit_code=137, timed_out=self.timeout_reported)]
         if "memory_mb" in request:
             return [result(exit_code=137, oom_killed=True)]
+        if "hosts" in request:
+            return [(client.STDOUT, self.resolved), result()]
         return [(client.STDOUT, b"30\n"), result()]
 
     def verify(self, *argv):
@@ -357,9 +389,12 @@ class VerifyTests(unittest.TestCase):
             "PASS  limits: a timeout kills the check",
             "PASS  limits: the memory cap kills the check",
             "PASS  limits: the process cap stops new processes  (30 of 200 threads started",
-            "arbox-check verify: 6 passed, 0 failed, 1 skipped",
+            "PASS  hosts: a requested name resolves to the check's loopback  (arbox-verify.test -> 127.0.0.1)",
+            "arbox-check verify: 7 passed, 0 failed, 1 skipped",
         ):
             self.assertIn(line, out)
+        named = [r for r in self.requests if "hosts" in r]
+        self.assertEqual([r["hosts"] for r in named], [["arbox-verify.test"]])
         probe = json.loads(self.requests[1]["argv"][2])
         self.assertEqual(probe["scratch_id"], "arbox-verify")
         self.assertEqual(probe["tmp_bytes"], 512 << 20)
@@ -374,6 +409,13 @@ class VerifyTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("FAIL  limits: a timeout kills the check", out)
         self.assertIn("1 failed", out)
+
+    def test_a_name_that_does_not_resolve_fails_the_run(self):
+        self.resolved = b""
+        code, out = self.verify()
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL  hosts: a requested name resolves to the check's loopback"
+                      "  (arbox-verify.test -> no answer)", out)
 
     def test_browser_mode_probes_a_browser_check(self):
         code, out = self.verify("--browser")

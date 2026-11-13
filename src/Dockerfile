@@ -91,12 +91,21 @@ RUN npm install -g \
 #     sqlite, postgres, zlib, lzma.
 #   - protobuf-compiler for tonic/prost.
 #   - Database CLI clients: psql, redis-cli, mysql, sqlite3.
-#   - Database servers: postgresql, redis-server. Nothing starts them. They
-#     are here so an `arbox-check` check, which has no network, can run a
-#     project's database on its own loopback (README, "Checking the
-#     browser"). postgresql-common is installed first so the sed can switch
-#     off `create_main_cluster` before the server package's post-install
-#     would create a system-wide cluster nobody uses.
+#   - Database servers: PostgreSQL with pgvector, and redis-server. Nothing
+#     starts them. They are here so an `arbox-check` check, which has no
+#     network, can run a project's database on its own loopback (README,
+#     "Checking the browser").
+#     PostgreSQL comes from apt.postgresql.org at PG_MAJOR, not from Ubuntu:
+#     the major then matches what projects develop against instead of
+#     following the Ubuntu release, and pgvector there is current (noble's
+#     0.6.0 has no `halfvec`). postgresql-common goes in first because it
+#     ships the script and signing key that enable that repository; it is
+#     installed again afterwards to take the repository's own version while
+#     its config file is still untouched, and only then does the sed switch
+#     off `create_main_cluster`, before the server package's post-install
+#     would create a system-wide cluster nobody uses. On an Ubuntu release
+#     the repository does not carry, the build falls back to Ubuntu's own
+#     PostgreSQL, without pgvector, rather than failing.
 #   - gdb, strace and lsof for debugging.
 #   - Embedded / serial userspace: libudev-dev (espflash and anything on
 #     serialport-rs link libudev to enumerate ports), dfu-util (ESP32-S2/S3
@@ -159,16 +168,27 @@ RUN npm install -g \
 #     git-delta for readable diffs, shfmt beside shellcheck, envsubst
 #     (gettext-base) and bc for shell scripts, wayland-clipboard for image
 #     paste, python + uv (later) for PEP-723 scripts.
+ARG PG_MAJOR=17
 RUN apt-get update \
  && apt-get install -y --no-install-recommends postgresql-common \
+ && if /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y; then \
+        apt-get install -y --no-install-recommends postgresql-common \
+        && PG="postgresql-${PG_MAJOR} postgresql-client-${PG_MAJOR} postgresql-${PG_MAJOR}-pgvector"; \
+    else \
+        echo "arbox: apt.postgresql.org has no packages for this Ubuntu release;" \
+             "using Ubuntu's own PostgreSQL, without pgvector" >&2 \
+        && rm -f /etc/apt/sources.list.d/pgdg.sources \
+        && apt-get update \
+        && PG="postgresql postgresql-client"; \
+    fi \
  && sed -ri 's/#(create_main_cluster) .*$/\1 = false/' /etc/postgresql-common/createcluster.conf \
  && apt-get install -y --no-install-recommends \
       build-essential pkg-config clang libclang-dev cmake mold ninja-build \
       just \
       libssl-dev libsqlite3-dev libpq-dev zlib1g-dev liblzma-dev \
       protobuf-compiler \
-      postgresql-client redis-tools default-mysql-client sqlite3 \
-      postgresql redis-server \
+      ${PG} redis-tools default-mysql-client sqlite3 \
+      redis-server \
       gdb strace lsof \
       libudev-dev dfu-util picocom \
       git git-lfs git-delta openssh-client \
@@ -363,6 +383,27 @@ ARG GRAPHIFY_VERSION=0.9.127
 RUN UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/usr/local/bin \
     UV_PYTHON_INSTALL_DIR=/opt/uv-python \
     uv tool install --no-cache "graphifyy==${GRAPHIFY_VERSION}"
+
+# RustFS (S3-compatible object storage). Nothing starts it: like the database
+# servers in the apt layer, it is here so an `arbox-check` check, which has no
+# network and no Docker, can run the object store a project expects on its own
+# loopback. Versioned zip from GitHub releases, the static musl build, checked
+# against the SHA-256 the release publishes in SHA256SUMS. A bump changes all
+# three ARG lines. The zip holds one ~290 MB binary.
+ARG RUSTFS_VERSION=1.0.5
+ARG RUSTFS_SHA256_AMD64=3d9d42bb4cb7a1589266090d4f9f8238465506cdd9d5e897193377dd6f610aac
+ARG RUSTFS_SHA256_ARM64=082834d38167f2fa581e98d14a7126e3e203153e38ae5882eca8d02a4207d12f
+RUN case "${TARGETARCH}" in \
+        amd64) ARCH=x86_64;  SUM="${RUSTFS_SHA256_AMD64}" ;; \
+        arm64) ARCH=aarch64; SUM="${RUSTFS_SHA256_ARM64}" ;; \
+        *)     echo "arbox: unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+ && curl -fsSL "https://github.com/rustfs/rustfs/releases/download/${RUSTFS_VERSION}/rustfs-linux-${ARCH}-musl-v${RUSTFS_VERSION}.zip" \
+      -o /tmp/rustfs.zip \
+ && echo "${SUM}  /tmp/rustfs.zip" | sha256sum -c - \
+ && unzip -q /tmp/rustfs.zip -d /tmp/rustfs \
+ && install -m 0755 /tmp/rustfs/rustfs /usr/local/bin/rustfs \
+ && rm -rf /tmp/rustfs.zip /tmp/rustfs
 
 # Cache-bust barrier for the five agent layers below. `arbox update` passes a
 # fresh value here (a unix timestamp) as a --build-arg, which invalidates this

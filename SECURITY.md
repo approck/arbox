@@ -43,8 +43,9 @@ paths. The threat model and what's in/out of scope is documented in the
 - Under `--check-runner`: anything a request through the runner socket can
   obtain beyond the fixed check template in
   [src/arbox-check.md](src/arbox-check.md) — a network, a mount, a device, a
-  capability, another image, writes outside the check's own scratch dir — or
-  the runner socket reaching a container launched without the flag.
+  capability, another image, writes outside the check's own scratch dir, a
+  host name that resolves anywhere but the check's own loopback — or the
+  runner socket reaching a container launched without the flag.
 - Under `--check-ro`: a path reaching a check although it is the home
   directory, a credential or agent-state path, or a path the session can
   write; or any further host directory reaching a check without the flag.

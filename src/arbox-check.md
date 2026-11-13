@@ -37,8 +37,9 @@ nothing from the flag, and no request can name a mount.
 ## Client
 
 ```
-arbox-check run --scratch ID [--cwd DIR] [--env NAME=VALUE]... [--browser]
-                [--memory-mb N] [--pids N] [--cpus N] [--timeout SECONDS] -- CMD [ARGS...]
+arbox-check run --scratch ID [--cwd DIR] [--env NAME=VALUE]... [--host NAME]...
+                [--browser] [--memory-mb N] [--pids N] [--cpus N]
+                [--timeout SECONDS] -- CMD [ARGS...]
 arbox-check describe
 ```
 
@@ -73,8 +74,8 @@ refused.
 Request fields: `op` (`run` or `describe`); for `run`, `argv` (non-empty),
 `scratch` (`^[a-z0-9][a-z0-9_-]{0,63}$`), and optionally `cwd` (absolute,
 no `.`/`..`, inside the workspace or the check's scratch), `env` (object;
-names `^[A-Z_][A-Z0-9_]*$`), `memory_mb`, `pids`, `cpus`, `timeout_secs`,
-`browser` (bool).
+names `^[A-Z_][A-Z0-9_]*$`), `hosts` (at most 32 lowercase DNS names),
+`memory_mb`, `pids`, `cpus`, `timeout_secs`, `browser` (bool).
 Unknown fields are rejected. The result carries `exit_code`, `timed_out`,
 `oom_killed`, and the `limits` the check ran under. Closing the connection
 before the result kills the check.
@@ -86,6 +87,10 @@ command, working directory, extra env, and limits:
 
 - `--network none` (a private loopback only), `--read-only` root, a private
   512 MiB `/tmp`;
+- `--add-host NAME:127.0.0.1` for each name in the request's `hosts`. A
+  check has no DNS, and a dev server that must be reached by name (the host
+  name its TLS certificate carries) would otherwise not resolve. The address
+  is always the check's own loopback; the request supplies only names;
 - `--cap-drop ALL` and `no-new-privileges`, which also stops the image's
   passwordless sudo from elevating;
 - the session uid:gid;
@@ -140,7 +145,8 @@ vary. It uses only the normal request path, so it tests what an audit gets:
    cgroup limits, `RLIMIT_FSIZE`, PID namespace) and prints JSON;
 4. checks that trip the limits: `sleep 30` under `--timeout 2` must be
    reported timed out, 256 MiB under `--memory-mb 64` OOM-killed, and fewer
-   than 200 threads may start under `--pids 32`;
+   than 200 threads may start under `--pids 32`; and a check asking for the
+   host `arbox-verify.test` must resolve it to `127.0.0.1`;
 5. with `--browser`: the probe again in a `--browser` check (adding a
    `/dev/shm` size check), and both browsers screenshotting a page served on
    the check's loopback.
@@ -182,6 +188,14 @@ A socket file inside the workspace or another read-only mount is reachable
 from a check: a read-only mount does not stop `connect()`. git's fsmonitor
 daemon, for one, keeps `.git/fsmonitor--daemon.ipc` there, leading to a host
 process. `verify` searches every read-only mount and reports any it finds.
+
+A request's `hosts` reach docker as `--add-host` values, the one place a
+request string lands inside a docker flag's value rather than in its own
+argument. The runner writes the address itself, always `127.0.0.1`, and
+accepts a name only if it is dot-separated labels of lowercase letters,
+digits, and inner hyphens, so a name cannot carry a colon and an address of
+its own. The worst a request can do is make a name resolve to the loopback of
+a container that has no other network.
 
 The runner never runs a shell, caps frame size, and reports errors only to
 the client: it runs while the session's TUI owns the terminal.

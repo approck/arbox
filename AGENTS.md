@@ -139,6 +139,8 @@ Everything downloaded into the image is pinned by an `ARG <NAME>_VERSION=` line 
 | `WRANGLER_VERSION` | Cloudflare Workers CLI, via npm. | https://registry.npmjs.org/wrangler/latest |
 | `GH_VERSION` | GitHub CLI, from GitHub releases. | https://api.github.com/repos/cli/cli/releases/latest |
 | `GRAPHIFY_VERSION` | graphify, via uv from PyPI (package `graphifyy`). Needs a Python the host codename ships or uv can fetch. | https://pypi.org/pypi/graphifyy/json |
+| `PG_MAJOR` | PostgreSQL major for the server and client, from apt.postgresql.org. A major, not a full version: packages float within it. | https://www.postgresql.org/support/versioning/ |
+| `RUSTFS_VERSION` | RustFS object store, from GitHub releases, for checks that need one. Bump `RUSTFS_SHA256_AMD64` and `RUSTFS_SHA256_ARM64` with it, from the release's `SHA256SUMS`. | https://api.github.com/repos/rustfs/rustfs/releases/latest |
 
 Rules for re-pinning:
 

@@ -77,6 +77,8 @@ def parse_args(argv):
                      help="working directory inside the workspace or the scratch dir (default: scratch)")
     run.add_argument("--env", action="append", default=[], metavar="NAME=VALUE",
                      help="extra environment variable (repeatable); nothing else is inherited")
+    run.add_argument("--host", action="append", default=[], metavar="NAME",
+                     help="make NAME resolve to the check's own loopback (repeatable); a check has no DNS")
     run.add_argument("--memory-mb", type=int, metavar="N")
     run.add_argument("--pids", type=int, metavar="N")
     run.add_argument("--cpus", type=float, metavar="N")
@@ -113,6 +115,8 @@ def build_request(args):
         env[name] = value
     if env:
         request["env"] = env
+    if args.host:
+        request["hosts"] = args.host
     for field in ("memory_mb", "pids", "cpus", "timeout_secs"):
         value = getattr(args, field)
         if value is not None:
@@ -162,6 +166,7 @@ def print_description(d):
         f"private /tmp ({d['tmp_size']})",
         "  environment: the image's defaults, HOME, LANG, CARGO_NET_OFFLINE, CARGO_TARGET_DIR,",
         "               and --env values; nothing from the session or the host",
+        "  host names:  none resolve (no DNS); --host NAME maps NAME to the check's own loopback",
         "  privileges:  all capabilities dropped, no-new-privileges (sudo cannot elevate)",
         "  not present: credentials, agent state, sockets, devices, the host home",
         f"  limits:      memory {defaults['memory_mb']} MiB, {defaults['pids']} processes, "
@@ -251,6 +256,9 @@ DOCKER_DEV = {
 DOCKER_INIT = ("docker-init", "tini")
 
 ALLOC_256M = "b = b'x' * (256 << 20); print(len(b))"
+# .test is reserved, so nothing outside a check can answer for this name.
+VERIFY_HOST = "arbox-verify.test"
+RESOLVE_HOST = f"import socket; print(socket.gethostbyname({VERIFY_HOST!r}))"
 THREADS_200 = """
 import threading
 stop, started = threading.Event(), 0
@@ -418,12 +426,37 @@ def user_home():
         return None
 
 
+def leads_only_to(top, target):
+    """Whether directory `top` holds nothing but the directories on the way down to `target`."""
+    path = top
+    for part in os.path.relpath(target, top).split(os.sep):
+        try:
+            if os.listdir(path) != [part]:
+                return False
+        except OSError:
+            return False
+        path = os.path.join(path, part)
+    return True
+
+
 def probe_secrets(expect):
     home = user_home()
     if home is None:
         yield "secrets: no credentials or agent state", True, "no home directory for this uid"
         return
-    present = [rel for rel in SECRET_PATHS if os.path.lexists(os.path.join(home, rel))]
+    present = []
+    for rel in SECRET_PATHS:
+        path = os.path.join(home, rel)
+        if not os.path.lexists(path):
+            continue
+        # A check's scratch is mounted below ~/.arbox, so that directory exists
+        # in every check. It is clean when it holds only the way down to the
+        # checks root: no profiles, no runner sockets. What the checks root
+        # itself holds is the isolation probe's business.
+        root = expect["scratch_root"]
+        if root.startswith(path + os.sep) and leads_only_to(path, root):
+            continue
+        present.append(rel)
     yield (f"secrets: no credentials or agent state under {home}", not present,
            ", ".join(present) or "none present")
 
@@ -615,6 +648,11 @@ def verify(browser):
         return started < 200, f"{started} of 200 threads started under a 32-process cap"
     trip(tally, "limits: the process cap stops new processes",
          {"argv": ["python3", "-c", THREADS_200], "pids": 32}, threads)
+
+    def named(r, out):
+        return out.strip() == "127.0.0.1", f"{VERIFY_HOST} -> {out.strip() or 'no answer'}"
+    trip(tally, "hosts: a requested name resolves to the check's loopback",
+         {"argv": ["python3", "-c", RESOLVE_HOST], "hosts": [VERIFY_HOST]}, named)
 
     if browser:
         browser_expect = {
