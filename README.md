@@ -593,7 +593,8 @@ everything built on them do.
 The image ships the userspace side: the Wayland client libraries, Mesa's GL
 and Vulkan drivers **including their software rasterizers** (llvmpipe and
 lavapipe), fontconfig and a cursor theme, GTK 4 and libadwaita with their dev
-headers for gtk-rs builds, and `eglinfo` / `vulkaninfo` to check what an app
+headers for gtk-rs builds, the xkbcommon X11 dev library that some crates
+link even on Wayland, and `eglinfo` / `vulkaninfo` to check what an app
 will get. So a window works with no GPU passthrough at all — `--gpu`
 makes it fast, it doesn't make it possible.
 

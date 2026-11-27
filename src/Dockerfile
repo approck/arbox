@@ -120,7 +120,10 @@ RUN npm install -g \
 #     adwaita-icon-theme supplies the pointer cursor (invisible without a
 #     theme); libdbus-1-3 because Qt (PySide6/PyQt6 wheels) links it even on
 #     Wayland; libgtk-4-dev + libadwaita-1-dev so gtk-rs / relm4 / PyGObject
-#     projects build; mesa-utils + vulkan-tools (eglinfo, vulkaninfo) to see
+#     projects build; libxkbcommon-x11-dev because crates that link
+#     libxkbcommon-x11 (keyboard handling in terminal emulators, for one)
+#     fail at link time without it, even when they only run on Wayland;
+#     mesa-utils + vulkan-tools (eglinfo, vulkaninfo) to see
 #     whether an app got hardware or software rendering. The compositor
 #     socket and /dev/dri are NOT in the image — they come in at runtime,
 #     the socket by default (`--no-mount-wayland` withholds), the render
@@ -150,7 +153,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libegl1 libgles2 libgl1 libgl1-mesa-dri \
       libvulkan1 mesa-vulkan-drivers \
       fontconfig adwaita-icon-theme libdbus-1-3 \
-      libgtk-4-dev libadwaita-1-dev \
+      libgtk-4-dev libadwaita-1-dev libxkbcommon-x11-dev \
       mesa-utils vulkan-tools \
       python3 python3-venv python3-pip \
     && rm -rf /var/lib/apt/lists/*
