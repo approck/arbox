@@ -138,6 +138,7 @@ Everything downloaded into the image is pinned by an `ARG <NAME>_VERSION=` line 
 | `PNPM_VERSION` | pnpm, via npm. | https://registry.npmjs.org/pnpm/latest |
 | `WRANGLER_VERSION` | Cloudflare Workers CLI, via npm. | https://registry.npmjs.org/wrangler/latest |
 | `GH_VERSION` | GitHub CLI, from GitHub releases. | https://api.github.com/repos/cli/cli/releases/latest |
+| `GRAPHIFY_VERSION` | graphify, via uv from PyPI (package `graphifyy`). Needs a Python the host codename ships or uv can fetch. | https://pypi.org/pypi/graphifyy/json |
 
 Rules for re-pinning:
 

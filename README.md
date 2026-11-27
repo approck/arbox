@@ -66,7 +66,8 @@ or a process that you intentionally gave access to your mounted credentials.
   `~/.claude` + `~/.claude.json` and nothing else, `arbox codex` mounts
   `~/.codex`, `arbox opencode` mounts `~/.config/opencode` +
   `~/.local/share/opencode`, `arbox agy` mounts `~/.gemini` +
-  `~/.config/antigravity`, and `arbox grok` mounts `~/.grok`. `arbox bash`,
+  `~/.config/antigravity`, and `arbox grok` mounts `~/.grok`. `arbox
+  graphify` mounts Claude's, since graphify drives claude. `arbox bash`,
   `arbox run`, `arbox playwright`, and `arbox deno` mount **none** of them. Override in
   either direction on any verb with `--mount-<agent>` / `--no-mount-<agent>`
   (see [State mounts](#state-mounts)). A compromised agent could
@@ -214,7 +215,7 @@ arbox grok                         # xAI Grok Build CLI
 ```
 
 The first build can take a few minutes because the image installs common
-development packages plus uv, deno, Node 22, bun, pnpm, wrangler, Playwright
+development packages plus uv, deno, Node 22, bun, pnpm, wrangler, gh, graphify, Playwright
 with chromium + firefox baked in (~700 MB just for the browsers), and all five
 coding agents (claude, codex, opencode, agy, grok). Subsequent launches reuse the per-host
 image tag, which is `arbox:<ubuntu-codename>-uid<uid>-<dockerfile-hash>`.
@@ -240,6 +241,7 @@ clear message.
 | `arbox [OPTIONS] bash ARGS...`  | Open an interactive login bash inside the container (args go to `bash -l`, so `arbox bash -c 'cargo test'` works). No agent state is mounted — add `--mount-<agent>` before the verb to run one from the shell. |
 | `arbox [OPTIONS] playwright ARGS...` | Run the Playwright CLI (`test`, `codegen`, `show-report`, …). Image ships Node + Playwright + chromium + firefox. No agent state is mounted. |
 | `arbox [OPTIONS] deno ARGS...` | Run deno (`task`, `run`, `test`, …) from the image. No agent or tool state is mounted — add `--mount-wrangler` / `--mount-gh` before the verb when a task needs that login. |
+| `arbox [OPTIONS] graphify ARGS...` | Run graphify (`install`, `update .`, `query`, …) from the image, writing `graphify-out/` in the workspace. Mounts `~/.claude` + `~/.claude.json`, and no other agent's state, because graphify drives claude. See [graphify](#graphify). |
 | `arbox [OPTIONS] wrangler ARGS...` | Run the Cloudflare Workers CLI (`dev`, `deploy`, `d1`, …) from the image, so the host needs neither node nor wrangler. The only verb that mounts wrangler's config dir, so your `wrangler login` carries over. |
 | `arbox [OPTIONS] gh ARGS...`    | Run the GitHub CLI (`pr`, `issue`, `run`, `auth`, …) from the image. The only verb that mounts gh's config dir, so your `gh auth login` carries over and `git push` over HTTPS works via `gh auth git-credential`. |
 | `arbox [OPTIONS] run CMD...`    | Run a one-off command inside the container. No agent state is mounted. |
@@ -267,8 +269,8 @@ so the tool's own "unknown option" error has an explanation next to it. It is
 only a warning: codex and wrangler have a `--profile` of their own, and `run`
 can wrap anything. `arbox --help` lists every option.
 
-`claude`, `codex`, `opencode`, `agy`, `grok`, `playwright`, `deno`, `wrangler`,
-`gh`, `bash`, and `run` must be invoked from inside a git repository — they mount the git toplevel as
+`claude`, `codex`, `opencode`, `agy`, `grok`, `playwright`, `deno`, `graphify`,
+`wrangler`, `gh`, `bash`, and `run` must be invoked from inside a git repository — they mount the git toplevel as
 the workspace and `cd` into your current directory. `status`, `update`,
 `clean`, and `install-nvidia-container-toolkit` do not require a repo.
 
@@ -301,6 +303,7 @@ Each tool's credentials and history live in a dot-directory on your host, and
 | `arbox grok`       | `~/.grok` |
 | `arbox wrangler`   | wrangler's config dir (`~/.config/.wrangler` on Linux) |
 | `arbox gh`         | gh's config dir (`~/.config/gh`) |
+| `arbox graphify`   | `~/.claude`, `~/.claude.json` |
 | `arbox bash`, `arbox run`, `arbox playwright`, `arbox deno` | none |
 
 So `arbox codex` cannot read your Claude credentials, plans, or session
@@ -348,6 +351,7 @@ state mounts:
   each agent verb mounts only its own state (claude, codex, opencode, agy, grok);
   `arbox wrangler` mounts wrangler's config dir (your Cloudflare login);
   `arbox gh` mounts gh's config dir (your GitHub login);
+  `arbox graphify` mounts claude's state (graphify drives claude);
   bash, run, playwright and deno mount none of it.
   override on any verb with --mount-<name> / --no-mount-<name>.
   wrangler config: /home/jason/.config/.wrangler (bound only with `arbox wrangler` or --mount-wrangler)
@@ -933,6 +937,31 @@ host gh with no keyring would use, so a host that keeps its token in the
 system keyring instead will not see the container's login, and vice versa.
 Log in on whichever side you use gh from, or run `gh auth login` in both.
 
+### graphify
+
+`arbox graphify ...` runs [graphify](https://pypi.org/project/graphifyy/)
+(PyPI package `graphifyy`, pinned in the image) against the current
+workspace, so nothing is installed on the host. It turns the repo into a
+knowledge graph under `graphify-out/` in the workspace, and ships a Claude
+Code skill that queries that graph instead of grepping raw files:
+
+```bash
+arbox graphify install          # skill -> ~/.claude/skills/graphify, registered in ~/.claude/CLAUDE.md
+arbox graphify claude install   # this repo: a CLAUDE.md section + .claude/settings.json hooks
+arbox graphify update .         # rebuild the graph from code; no model call
+arbox claude                    # the skill and hooks are live here
+```
+
+It is the one non-agent verb that mounts agent state: Claude's `~/.claude` +
+`~/.claude.json`, and no other agent's. `install` writes the skill there,
+and a full `graphify extract` sends documents and media through the image's
+`claude`, which needs that login. `--no-mount-claude` gives a run with no
+credential at all, which is enough for `update .` and `extract . --code-only`.
+
+The hooks `graphify claude install` writes call graphify by its absolute path
+inside the image. A host claude opening the same repo has no graphify there,
+so the hooks fail open: they are skipped silently rather than blocking.
+
 ## Windows Quirks
 
 ### Git Worktrees
@@ -984,7 +1013,7 @@ Files created inside the container will appear to be owned by UID/GID 1000 in th
    holding the browsers' shared libraries and fonts, then pinned Node. The
    main apt set (build tools, database clients, serial, audio and Wayland/
    Mesa GUI userspace, agent ergonomics) and the pinned uv, deno, bun, pnpm,
-   wrangler, and gh installs all come after (architecture chosen from BuildKit's
+   wrangler, gh, and graphify installs all come after (architecture chosen from BuildKit's
    `TARGETARCH`), so adding a package or bumping a tool leaves the browsers
    cached. Below that it bakes in the coding agents, mirrors the host
    user/group, and orders `PATH` so `/usr/local/bin` (the baked agents) wins
@@ -994,7 +1023,8 @@ Files created inside the container will appear to be owned by UID/GID 1000 in th
    workspace, git worktree metadata, Rust toolchain, the wrangler and gh
    config dirs and the state dirs `launch::select()` resolved for this verb —
    an agent verb's own agent, wrangler's config dir for `arbox wrangler`, gh's
-   for `arbox gh`, nothing for `bash`/`run`/`playwright`/`deno` — adjusted by any
+   for `arbox gh`, Claude's for `arbox graphify`, nothing for
+   `bash`/`run`/`playwright`/`deno` — adjusted by any
    `--mount-<name>` /
    `--no-mount-<name>` flags. Agent *binaries* are never
    mounted — they come from the image. With `--profile NAME` each agent's state

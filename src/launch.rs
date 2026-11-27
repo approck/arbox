@@ -196,7 +196,8 @@ impl Selection {
 ///
 /// The defaults are deliberately narrow. An agent verb passes its own name in
 /// `agents` and nothing else; a tool verb (`arbox wrangler`, `arbox gh`)
-/// passes its own name in `tools`; every other verb (`bash`, `run`,
+/// passes its own name in `tools`; `arbox graphify` passes the one agent it
+/// drives (`GRAPHIFY_AGENTS`); every other verb (`bash`, `run`,
 /// `playwright`, `deno`) passes nothing at all. So `arbox codex` never sees your
 /// Claude credentials or session history, `arbox playwright test` sees no
 /// credentials whatsoever, and a Cloudflare or GitHub token only reaches the
@@ -813,7 +814,7 @@ pub fn run_playwright(extra: Vec<String>, opts: Opts) -> Result<ExitCode> {
     // Dockerfile), so this works without any host-side setup.
     // Nothing credential-bearing by default: a browser test run has no use
     // for your Claude, Codex, or Cloudflare credentials.
-    run_uncredentialed("playwright", extra, opts)
+    run_binary("playwright", &[], extra, opts)
 }
 
 /// `arbox deno ...` — run the image's deno against the current workspace.
@@ -822,15 +823,36 @@ pub fn run_playwright(extra: Vec<String>, opts: Opts) -> Result<ExitCode> {
 /// shells out to wrangler or gh gets that login only when asked for by name
 /// (`arbox --mount-wrangler deno task deploy`).
 pub fn run_deno(extra: Vec<String>, opts: Opts) -> Result<ExitCode> {
-    run_uncredentialed("deno", extra, opts)
+    run_binary("deno", &[], extra, opts)
 }
 
-/// Shared skeleton for the binary verbs that mount no agent or tool state
-/// unless a `--mount-<name>` asks for it.
-fn run_uncredentialed(bin: &'static str, extra: Vec<String>, opts: Opts) -> Result<ExitCode> {
+/// The agent state `arbox graphify` mounts by default. graphify is a Claude
+/// Code companion: `graphify install` writes its skill into `~/.claude`, and
+/// a full `graphify extract` sends documents and media through the image's
+/// `claude` CLI, which needs that login. No other agent's state comes along.
+const GRAPHIFY_AGENTS: &[&str] = &["claude"];
+
+/// `arbox graphify ...` — run the image's graphify against the current
+/// workspace, writing `graphify-out/` there.
+///
+/// `--no-mount-claude` gives a run with no credentials at all, which is all
+/// `graphify update .` and `graphify extract . --code-only` need.
+pub fn run_graphify(extra: Vec<String>, opts: Opts) -> Result<ExitCode> {
+    run_binary("graphify", GRAPHIFY_AGENTS, extra, opts)
+}
+
+/// Shared skeleton for the binary verbs that are neither an agent nor a
+/// `TOOLS` entry: `agents` is the verb's default agent state (usually none),
+/// and `--mount-<name>` / `--no-mount-<name>` adjust it as on every verb.
+fn run_binary(
+    bin: &'static str,
+    agents: &[&str],
+    extra: Vec<String>,
+    opts: Opts,
+) -> Result<ExitCode> {
     let host = host::detect()?;
     host::require_git(&host)?;
-    let sel = select(&[], &[], &opts.mounts);
+    let sel = select(agents, &[], &opts.mounts);
     ensure_state(&host, &sel, opts.profile.as_deref())?;
     let mut argv = vec![bin.to_string()];
     argv.extend(extra);
@@ -2759,6 +2781,29 @@ mod tests {
                 "{rel} must not be mounted by bash/run/playwright/deno"
             );
         }
+    }
+
+    #[test]
+    fn graphify_verb_mounts_only_claude_state() {
+        let sel = select(GRAPHIFY_AGENTS, &[], &MountOverrides::default());
+        assert_eq!(sel.agents, vec!["claude"]);
+        assert!(sel.tools.is_empty());
+
+        let specs = mount_specs(&fake_host(), None, &sel);
+        for own in ["/home/jason/.claude", "/home/jason/.claude.json"] {
+            assert!(dst(&specs, own).is_some(), "{own} must be mounted");
+        }
+        for (rel, _) in agent_state_paths(&["codex", "opencode", "agy", "grok"]) {
+            assert!(
+                dst(&specs, &format!("/home/jason/{rel}")).is_none(),
+                "{rel} must not be mounted for `arbox graphify`"
+            );
+        }
+
+        // --no-mount-claude leaves a credential-free run.
+        let mut ov = MountOverrides::default();
+        ov.set("claude", false);
+        assert!(select(GRAPHIFY_AGENTS, &[], &ov).agents.is_empty());
     }
 
     #[test]

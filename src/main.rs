@@ -107,7 +107,8 @@ struct Cli {
     ssh_agent: bool,
 
     // Per-agent state mounts. Each agent verb mounts its OWN state and
-    // nothing else; every other verb (bash, run, playwright) mounts none. So
+    // nothing else; `graphify` mounts Claude's, since it drives claude; every
+    // other verb (bash, run, playwright, deno) mounts none. So
     // `arbox codex` cannot read your Claude credentials or session history,
     // and `arbox bash` starts with no agent credentials at all. These flags
     // override that in either direction, on any verb.
@@ -277,6 +278,19 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Run graphify (codebase -> knowledge graph): `arbox graphify update .`.
+    ///
+    /// Runs the graphify baked into the image against the current workspace,
+    /// writing `graphify-out/` there. Mounts Claude's `~/.claude` +
+    /// `~/.claude.json` (and no other agent's), because graphify drives
+    /// claude: `arbox graphify install` puts its skill where `arbox claude`
+    /// sees it. `--no-mount-claude` for a credential-free run. Everything
+    /// after `graphify` is forwarded verbatim.
+    #[command(disable_help_flag = true)]
+    Graphify {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Run the Cloudflare Workers CLI: `arbox wrangler dev`.
     ///
     /// Runs the wrangler baked into the image against the current workspace,
@@ -356,6 +370,7 @@ impl Cmd {
             Cmd::Bash { args } => ("bash", args),
             Cmd::Playwright { args } => ("playwright", args),
             Cmd::Deno { args } => ("deno", args),
+            Cmd::Graphify { args } => ("graphify", args),
             Cmd::Wrangler { args } => ("wrangler", args),
             Cmd::Gh { args } => ("gh", args),
             Cmd::Run { cmd } => ("run", cmd),
@@ -517,6 +532,7 @@ fn dispatch(cmd: Cmd, opts: launch::Opts) -> Result<ExitCode> {
         Cmd::Bash { args } => launch::run_bash(args, opts),
         Cmd::Playwright { args } => launch::run_playwright(args, opts),
         Cmd::Deno { args } => launch::run_deno(args, opts),
+        Cmd::Graphify { args } => launch::run_graphify(args, opts),
         Cmd::Wrangler { args } => launch::run_wrangler(args, opts),
         Cmd::Gh { args } => launch::run_gh(args, opts),
         Cmd::Run { cmd } => launch::run_argv(cmd, opts),
@@ -558,6 +574,10 @@ mod tests {
         let cli = parse(&["--mount-wrangler", "deno", "task", "deploy", "--help"]);
         assert!(cli.mount_wrangler);
         assert_eq!(passthrough(cli.cmd), ["task", "deploy", "--help"]);
+
+        let cli = parse(&["--no-mount-claude", "graphify", "update", ".", "--help"]);
+        assert!(cli.no_mount_claude);
+        assert_eq!(passthrough(cli.cmd), ["update", ".", "--help"]);
 
         let cli = parse(&["--audio", "run", "cargo", "test"]);
         assert!(cli.audio);

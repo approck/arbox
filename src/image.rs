@@ -306,6 +306,7 @@ pub fn print_status(profile: Option<&str>, mounts: &crate::launch::MountOverride
     for (name, credential) in crate::launch::tool_names() {
         println!("  `arbox {name}` mounts {name}'s config dir ({credential});");
     }
+    println!("  `arbox graphify` mounts claude's state (graphify drives claude);");
     println!("  bash, run, playwright and deno mount none of it.");
     println!("  override on any verb with --mount-<name> / --no-mount-<name>.");
     for (name, line) in crate::launch::tool_summaries(&host, &sel) {

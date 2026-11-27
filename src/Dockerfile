@@ -66,9 +66,9 @@ RUN ARCH=$(case "${TARGETARCH}" in \
 # downloads), so it sits as HIGH in the file as its dependencies allow: only
 # the browser-prerequisite apt layer and node (which supplies the npm that
 # fetches them) may precede it. Everything else — the main apt set, uv, deno,
-# bun, pnpm, wrangler, rustup, the agents — goes BELOW, so bumping or adding
-# any of them leaves the browsers cached. Nothing new should be inserted above
-# this point without a hard dependency reason.
+# bun, pnpm, wrangler, gh, graphify, rustup, the agents — goes BELOW, so
+# bumping or adding any of them leaves the browsers cached. Nothing new should
+# be inserted above this point without a hard dependency reason.
 ARG PLAYWRIGHT_VERSION=1.63.0
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
 RUN npm install -g \
@@ -302,12 +302,27 @@ RUN ARCH=$(case "${TARGETARCH}" in \
  && install -m 0755 "/tmp/gh_${GH_VERSION}_linux_${ARCH}/bin/gh" /usr/local/bin/gh \
  && rm -rf /tmp/gh.tar.gz "/tmp/gh_${GH_VERSION}_linux_${ARCH}"
 
+# graphify (code -> knowledge graph, plus a Claude Code skill that queries
+# it), pinned from PyPI, where the package is `graphifyy`. Installed as a uv
+# tool with every uv dir outside /root: the venv in /opt/uv-tools and the
+# entry point in /usr/local/bin, so the mirrored host user can read and run
+# both. UV_PYTHON_INSTALL_DIR only matters if the host codename's python3
+# falls outside graphifyy's supported range and uv fetches its own
+# interpreter. The venv's shebang points at that interpreter, so it must not
+# land under /root either. Every dependency ships wheels for amd64 and arm64,
+# so no compiler runs here. `arbox graphify` mounts Claude's state, because
+# graphify drives claude (see `run_graphify` in src/launch.rs).
+ARG GRAPHIFY_VERSION=0.9.121
+RUN UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/usr/local/bin \
+    UV_PYTHON_INSTALL_DIR=/opt/uv-python \
+    uv tool install --no-cache "graphifyy==${GRAPHIFY_VERSION}"
+
 # Cache-bust barrier for the five agent layers below. `arbox update` passes a
 # fresh value here (a unix timestamp) as a --build-arg, which invalidates this
 # layer and therefore every layer after it — the claude/codex/opencode/agy/grok
 # installs re-run and pull their latest published versions, while every
 # expensive layer ABOVE this point (apt, node, the ~700 MB Playwright browser
-# downloads, uv, deno, bun/pnpm/wrangler/gh, the baked rustup toolchain on
+# downloads, uv, deno, bun/pnpm/wrangler/gh, graphify, the baked rustup toolchain on
 # Windows/macOS) stays cached. The default 0 keeps ordinary cached builds (the auto-bootstrap on
 # first launch, `arbox update --force`'s --no-cache pass) unaffected: the
 # agents only move when you run `arbox update`. This barrier MUST stay below
