@@ -910,7 +910,12 @@ needed at all.
 
 `git push` over HTTPS works inside the box when your host `~/.gitconfig`
 (mounted read-only) names gh as the credential helper — what `gh auth setup-git`
-writes — and the config dir is mounted. SSH remotes are a separate matter:
+writes — and the config dir is mounted. `setup-git` records the absolute path
+of the gh that ran it, `/usr/bin/gh` for Ubuntu's or GitHub's apt package, so
+the image links its gh there too. A host gh at any other path (snap, Homebrew,
+`~/.local/bin`) writes that path instead, which doesn't exist in the box: point
+the helper at `/usr/bin/gh`, or use a bare `!gh auth git-credential`, which
+resolves on both sides. SSH remotes are a separate matter:
 arbox mounts no SSH keys, and the agent socket (with `known_hosts` and
 `config`) only under `--ssh-agent` (see
 [SSH agent](#ssh-agent---ssh-agent)).

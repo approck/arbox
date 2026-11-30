@@ -81,13 +81,15 @@ RUN npm install -g \
 # purpose. This is the layer that churns, which is exactly why it lives below
 # the browser download.
 #   - C/C++ build drivers + linkers: build-essential pkg-config clang
-#     libclang-dev cmake mold (clang+libclang-dev are required by bindgen-
-#     based crates; cmake/mold cover *-sys crates and faster linking).
+#     libclang-dev cmake mold ninja-build (clang+libclang-dev are required by
+#     bindgen-based crates; cmake/mold cover *-sys crates and faster linking;
+#     ninja is the generator meson and `cmake -G Ninja` builds expect), plus
+#     just for repos that keep their tasks in a justfile.
 #   - System libraries most non-trivial Rust crates link against: openssl,
 #     sqlite, postgres, zlib, lzma.
 #   - protobuf-compiler for tonic/prost.
-#   - Database CLI clients: psql, redis-cli, mysql.
-#   - gdb for debugging.
+#   - Database CLI clients: psql, redis-cli, mysql, sqlite3.
+#   - gdb, strace and lsof for debugging.
 #   - Embedded / serial userspace: libudev-dev (espflash and anything on
 #     serialport-rs link libudev to enumerate ports), dfu-util (ESP32-S2/S3
 #     DFU flashing), picocom (a serial terminal for when `espflash monitor`
@@ -132,20 +134,25 @@ RUN npm install -g \
 #   - openssh-client so git over SSH works under `arbox --ssh-agent`, which
 #     binds the host's agent socket at runtime. No keys are in the image.
 #   - unzip is what the deno and bun installs below unpack their releases with.
-#   - The rest are agent ergonomics: shells, search tools, network tools,
-#     wayland-clipboard for image paste, python + uv (later) for PEP-723
-#     scripts.
+#   - The rest are agent ergonomics: shells, search tools, network tools
+#     (iproute2 for `ss`/`ip`, netcat, wget, rsync), file inspection (file,
+#     xxd, zstd, and poppler-utils so agents can read PDFs via pdftotext),
+#     git-delta for readable diffs, shfmt beside shellcheck, envsubst
+#     (gettext-base) and bc for shell scripts, wayland-clipboard for image
+#     paste, python + uv (later) for PEP-723 scripts.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      build-essential pkg-config clang libclang-dev cmake mold \
+      build-essential pkg-config clang libclang-dev cmake mold ninja-build \
+      just \
       libssl-dev libsqlite3-dev libpq-dev zlib1g-dev liblzma-dev \
       protobuf-compiler \
-      postgresql-client redis-tools default-mysql-client \
-      gdb \
+      postgresql-client redis-tools default-mysql-client sqlite3 \
+      gdb strace lsof \
       libudev-dev dfu-util picocom \
-      git git-lfs openssh-client \
-      vim nano less sudo jq unzip zip \
-      ripgrep fd-find bat tree tmux shellcheck \
-      dnsutils iputils-ping \
+      git git-lfs git-delta openssh-client \
+      vim nano less sudo jq unzip zip zstd file xxd poppler-utils \
+      gettext-base bc \
+      ripgrep fd-find bat tree tmux shellcheck shfmt \
+      dnsutils iputils-ping iproute2 netcat-openbsd wget rsync \
       wl-clipboard \
       sox libsox-fmt-all alsa-utils pulseaudio-utils libasound2-plugins \
       libasound2-dev libpulse-dev \
@@ -289,6 +296,11 @@ RUN npm install -g "wrangler@${WRANGLER_VERSION}"
 # which is exactly what makes the mount persist it. With the config mounted,
 # a host ~/.gitconfig that names `gh auth git-credential` as the credential
 # helper makes `git push` over HTTPS work inside the box too.
+#
+# The /usr/bin/gh link is for that helper: `gh auth setup-git` writes it into
+# ~/.gitconfig as an absolute path to the gh that ran it, `!/usr/bin/gh auth
+# git-credential` for an apt-installed host gh, and that gitconfig is mounted
+# in. Without the link every HTTPS push fails with `/usr/bin/gh: not found`.
 ARG GH_VERSION=2.101.0
 RUN ARCH=$(case "${TARGETARCH}" in \
         amd64) echo amd64 ;; \
@@ -300,6 +312,7 @@ RUN ARCH=$(case "${TARGETARCH}" in \
       -o /tmp/gh.tar.gz \
  && tar -xzf /tmp/gh.tar.gz -C /tmp \
  && install -m 0755 "/tmp/gh_${GH_VERSION}_linux_${ARCH}/bin/gh" /usr/local/bin/gh \
+ && ln -s /usr/local/bin/gh /usr/bin/gh \
  && rm -rf /tmp/gh.tar.gz "/tmp/gh_${GH_VERSION}_linux_${ARCH}"
 
 # graphify (code -> knowledge graph, plus a Claude Code skill that queries
