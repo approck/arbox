@@ -45,7 +45,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # uv/deno/bun further down: no `curl | sh` against a moving install script.
 # Override NODE_VERSION at build time to bump. 22.x is required — @openai/codex's
 # npm package rejects anything older.
-ARG NODE_VERSION=22.23.2
+ARG NODE_VERSION=22.23.5
 RUN ARCH=$(case "${TARGETARCH}" in \
         amd64) echo x64 ;; \
         arm64) echo arm64 ;; \
@@ -69,7 +69,7 @@ RUN ARCH=$(case "${TARGETARCH}" in \
 # bun, pnpm, wrangler, gh, graphify, rustup, the agents — goes BELOW, so
 # bumping or adding any of them leaves the browsers cached. Nothing new should
 # be inserted above this point without a hard dependency reason.
-ARG PLAYWRIGHT_VERSION=1.63.0
+ARG PLAYWRIGHT_VERSION=1.65.1
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
 RUN npm install -g \
       "playwright@${PLAYWRIGHT_VERSION}" \
@@ -193,7 +193,7 @@ RUN install -d /etc/alsa/conf.d \
 # uv (Python package + project manager). Versioned tarball direct from
 # GitHub releases — no `curl | sh` against a moving install script. Override
 # UV_VERSION at build time to bump. Pinned checksum is a known TODO.
-ARG UV_VERSION=0.12.17
+ARG UV_VERSION=0.13.10
 RUN ARCH=$(case "${TARGETARCH}" in \
         amd64) echo x86_64-unknown-linux-gnu ;; \
         arm64) echo aarch64-unknown-linux-gnu ;; \
@@ -209,7 +209,7 @@ RUN ARCH=$(case "${TARGETARCH}" in \
 
 # deno (JS/TS runtime + script runner). Same pattern: versioned binary from
 # GitHub releases. Override DENO_VERSION at build time to bump.
-ARG DENO_VERSION=2.9.7
+ARG DENO_VERSION=2.9.8
 RUN ARCH=$(case "${TARGETARCH}" in \
         amd64) echo x86_64-unknown-linux-gnu ;; \
         arm64) echo aarch64-unknown-linux-gnu ;; \
@@ -248,7 +248,7 @@ RUN if [ "${BAKE_RUSTUP}" = "true" ]; then \
 # Same versioned-release pattern as uv/deno. NOTE: the plain linux-x64 build
 # requires an AVX2-capable CPU; on older hardware swap the asset name for
 # `bun-linux-x64-baseline.zip`.
-ARG BUN_VERSION=1.4.2
+ARG BUN_VERSION=1.4.5
 RUN ARCH=$(case "${TARGETARCH}" in \
         amd64) echo linux-x64 ;; \
         arm64) echo linux-aarch64 ;; \
@@ -266,7 +266,7 @@ RUN ARCH=$(case "${TARGETARCH}" in \
 # global npm package rather than through corepack: corepack downloads the
 # real package manager on first use (a network fetch at runtime, into an
 # ephemeral container cache) and is no longer distributed with Node 25+.
-ARG PNPM_VERSION=12.4.2
+ARG PNPM_VERSION=12.23.0
 RUN npm install -g "pnpm@${PNPM_VERSION}"
 
 # wrangler (Cloudflare Workers CLI). `wrangler dev` binds 8787 (worker) and
@@ -283,7 +283,7 @@ RUN npm install -g "pnpm@${PNPM_VERSION}"
 # Note also that the image has no browser and no xdg-open, so an interactive
 # login in here wants `wrangler login --device` (or `--browser false`).
 # (the Wayland socket puts a display in reach, but still no browser binary.)
-ARG WRANGLER_VERSION=4.135.0
+ARG WRANGLER_VERSION=4.169.1
 RUN npm install -g "wrangler@${WRANGLER_VERSION}"
 
 # gh (GitHub CLI). Versioned tarball from GitHub releases, same pattern as
@@ -301,7 +301,7 @@ RUN npm install -g "wrangler@${WRANGLER_VERSION}"
 # ~/.gitconfig as an absolute path to the gh that ran it, `!/usr/bin/gh auth
 # git-credential` for an apt-installed host gh, and that gitconfig is mounted
 # in. Without the link every HTTPS push fails with `/usr/bin/gh: not found`.
-ARG GH_VERSION=2.101.0
+ARG GH_VERSION=2.106.0
 RUN ARCH=$(case "${TARGETARCH}" in \
         amd64) echo amd64 ;; \
         arm64) echo arm64 ;; \
@@ -325,7 +325,7 @@ RUN ARCH=$(case "${TARGETARCH}" in \
 # land under /root either. Every dependency ships wheels for amd64 and arm64,
 # so no compiler runs here. `arbox graphify` mounts Claude's state, because
 # graphify drives claude (see `run_graphify` in src/launch.rs).
-ARG GRAPHIFY_VERSION=0.9.121
+ARG GRAPHIFY_VERSION=0.9.124
 RUN UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/usr/local/bin \
     UV_PYTHON_INSTALL_DIR=/opt/uv-python \
     uv tool install --no-cache "graphifyy==${GRAPHIFY_VERSION}"
