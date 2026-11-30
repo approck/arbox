@@ -364,21 +364,25 @@ RUN HOME=/tmp/agy-stage mkdir -p /tmp/agy-stage \
  && HOME=/tmp/agy-stage bash /tmp/agy-install.sh --dir /usr/local/bin \
  && rm -rf /tmp/agy-stage /tmp/agy-install.sh
 
-# Grok Build CLI (`grok`). The install.sh downloads a static binary into
-# $HOME/.grok/downloads and symlinks $GROK_BIN_DIR/grok at it; running as
-# root it ALSO drops /usr/local/bin/grok + /usr/local/bin/agent symlinks
-# pointing back into the staged HOME. We let it do all that, then resolve
-# the symlink chain to copy the real binary out to a path that survives
-# staged-HOME cleanup, replace the symlink with the real file, and drop
-# the `agent` alias (we only expose `grok` as an arbox verb).
+# Grok Build CLI (`grok`). Grok Build 2.x ships only through the unified
+# installer; the old https://x.ai/cli/install.sh still resolves the 1.x
+# stable channel. The unified install.sh installs nothing outside $HOME: it
+# keeps the binary as $GROK_HOME/downloads/agent-host-<version>-<platform>
+# (GROK_HOME defaults to $HOME/.grok), links $GROK_HOME/bin/agent-host at it
+# and bin/grok + bin/agent at that, and links the same three names into
+# ~/.local/bin. The binary can't stay in that layout: the staged HOME is
+# deleted below, and at runtime ~/.grok is the host's bind mount, which would
+# hide anything baked there. So we resolve the link chain and install the
+# real file as a root-owned /usr/local/bin/grok, which an in-container
+# `grok update` (run as the host uid) cannot replace, keeping `arbox update`
+# the only way the baked version moves. The `agent` alias goes away with
+# the staged HOME (we only expose `grok` as an arbox verb). The installer's
+# runtime unpack and compile-cache warm also land in the staged HOME and are
+# discarded; the binary redoes them on its first launch.
 RUN mkdir -p /tmp/grok-stage \
- && curl -fsSL https://x.ai/cli/install.sh -o /tmp/grok-install.sh \
- && HOME=/tmp/grok-stage GROK_BIN_DIR=/tmp/grok-stage/bin \
-      bash /tmp/grok-install.sh \
- && cp "$(readlink -f /usr/local/bin/grok)" /tmp/grok-bin \
- && rm -f /usr/local/bin/grok /usr/local/bin/agent \
- && mv /tmp/grok-bin /usr/local/bin/grok \
- && chmod +x /usr/local/bin/grok \
+ && curl -fsSL https://x.ai/cli/unified/install.sh -o /tmp/grok-install.sh \
+ && HOME=/tmp/grok-stage bash /tmp/grok-install.sh \
+ && install -m 0755 "$(readlink -f /tmp/grok-stage/.grok/bin/grok)" /usr/local/bin/grok \
  && rm -rf /tmp/grok-stage /tmp/grok-install.sh
 
 # Mirror the host user/group exactly.
