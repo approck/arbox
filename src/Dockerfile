@@ -26,18 +26,18 @@ ENV DEBIAN_FRONTEND=noninteractive
 # Everything else is a second apt layer underneath it, so adding a dev package
 # later re-runs that layer alone and leaves the ~700 MB of browsers cached.
 #   - ca-certificates + curl fetch the node tarball; xz-utils unpacks it.
-#   - The lib* set is Chromium's and Firefox's shared-library closure, and the
-#     fonts are what keep rendered pages (and emoji) from turning into boxes.
-#     These are launch-time requirements, not download-time ones, so they could
+#   - The lib* set is Chromium's and Firefox's shared-library closure. These
+#     are launch-time requirements, not download-time ones, so they could
 #     technically live below — they're here so the whole browser story is one
 #     contiguous block, at the cost of a re-download if the list ever changes.
 #     It rarely does; new browser versions ship their own bundled libraries.
+#     Fonts are launch-time too but deliberately NOT here: GUI windows share
+#     them and the list grows, so they live in apt part 2.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl xz-utils \
       libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libxkbcommon0 \
       libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 \
       libpango-1.0-0 libcairo2 libasound2t64 libatspi2.0-0 libxshmfence1 \
-      fonts-liberation fonts-noto-color-emoji \
     && rm -rf /var/lib/apt/lists/*
 
 # Node.js (LTS, pinned) — first of the downloaded toolchains, and ONLY because
@@ -131,6 +131,17 @@ RUN npm install -g \
 #     the socket by default (`--no-mount-wayland` withholds), the render
 #     nodes only under `--gpu`. No X11 server libs: the X11
 #     socket is never mounted.
+#   - Fonts, shared by browser pages and GUI windows. They're read at render
+#     time, never by the browser download, so they sit here where adding one
+#     doesn't re-fetch the browsers. fonts-noto-core is the family fontconfig
+#     prefers for `sans-serif` (and so Chromium's `system-ui`); without it
+#     those resolve to whatever happens to be left. fonts-dejavu-core is the
+#     broad symbol fallback (arrows, check marks: a ✓ drew as an empty box
+#     with Liberation alone). fonts-liberation supplies metric-compatible
+#     Arial/Times/Courier, fonts-noto-color-emoji keeps emoji from turning
+#     into boxes, and fonts-roboto is there because web font stacks name
+#     Roboto ahead of the generic families. No explicit fc-cache: fontconfig's
+#     dpkg trigger rebuilds the cache when these install.
 #   - openssh-client so git over SSH works under `arbox --ssh-agent`, which
 #     binds the host's agent socket at runtime. No keys are in the image.
 #   - unzip is what the deno and bun installs below unpack their releases with.
@@ -160,6 +171,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libegl1 libgles2 libgl1 libgl1-mesa-dri \
       libvulkan1 mesa-vulkan-drivers \
       fontconfig adwaita-icon-theme libdbus-1-3 \
+      fonts-noto-core fonts-dejavu-core fonts-liberation \
+      fonts-noto-color-emoji fonts-roboto \
       libgtk-4-dev libadwaita-1-dev libxkbcommon-x11-dev \
       mesa-utils vulkan-tools \
       python3 python3-venv python3-pip \
