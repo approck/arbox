@@ -215,7 +215,7 @@ arbox grok                         # xAI Grok Build CLI
 ```
 
 The first build can take a few minutes because the image installs common
-development packages plus uv, deno, Node 22, bun, pnpm, wrangler, gh, graphify, Playwright
+development packages plus uv, deno, Node 26, bun, pnpm, wrangler, gh, graphify, Playwright
 with chromium + firefox baked in (~700 MB just for the browsers), and all five
 coding agents (claude, codex, opencode, agy, grok). Subsequent launches reuse the per-host
 image tag, which is `arbox:<ubuntu-codename>-uid<uid>-<dockerfile-hash>`.

@@ -43,9 +43,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Node.js (LTS, pinned) — first of the downloaded toolchains, and ONLY because
 # Playwright's browser fetch below needs npm. Same versioned-tarball pattern as
 # uv/deno/bun further down: no `curl | sh` against a moving install script.
-# Override NODE_VERSION at build time to bump. 22.x is required — @openai/codex's
-# npm package rejects anything older.
-ARG NODE_VERSION=22.23.5
+# Override NODE_VERSION at build time to bump. 22.x or newer is required —
+# @openai/codex's npm package rejects anything older.
+ARG NODE_VERSION=26.14.0
 RUN ARCH=$(case "${TARGETARCH}" in \
         amd64) echo x64 ;; \
         arm64) echo arm64 ;; \
