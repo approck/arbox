@@ -26,6 +26,8 @@ ENV DEBIAN_FRONTEND=noninteractive
 # Everything else is a second apt layer underneath it, so adding a dev package
 # later re-runs that layer alone and leaves the ~700 MB of browsers cached.
 #   - ca-certificates + curl fetch the node tarball; xz-utils unpacks it.
+#   - libatomic1 because the node binary links libatomic.so.1 (since Node 26,
+#     on both x64 and arm64). Without it the first npm call below exits 127.
 #   - The lib* set is Chromium's and Firefox's shared-library closure. These
 #     are launch-time requirements, not download-time ones, so they could
 #     technically live below — they're here so the whole browser story is one
@@ -34,8 +36,8 @@ ENV DEBIAN_FRONTEND=noninteractive
 #     Fonts are launch-time too but deliberately NOT here: GUI windows share
 #     them and the list grows, so they live in apt part 2.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl xz-utils \
-      libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libxkbcommon0 \
+      ca-certificates curl xz-utils libatomic1 \
+      libnss3libatk1.0-0 libatk-bridge2.0-0 libcups2 libxkbcommon0 \
       libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 \
       libpango-1.0-0 libcairo2 libasound2t64 libatspi2.0-0 libxshmfence1 \
     && rm -rf /var/lib/apt/lists/*
