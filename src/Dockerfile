@@ -37,7 +37,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 #     them and the list grows, so they live in apt part 2.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl xz-utils libatomic1 \
-      libnss3libatk1.0-0 libatk-bridge2.0-0 libcups2 libxkbcommon0 \
+      libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libxkbcommon0 \
       libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 \
       libpango-1.0-0 libcairo2 libasound2t64 libatspi2.0-0 libxshmfence1 \
     && rm -rf /var/lib/apt/lists/*
