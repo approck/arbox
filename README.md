@@ -138,6 +138,18 @@ or a process that you intentionally gave access to your mounted credentials.
   unlock — until the container exits. The agent protocol has no read-only
   mode: a client can also add keys or remove every key the agent holds. See
   [SSH agent](#ssh-agent---ssh-agent).
+- **Target code runs in throwaway check containers only with
+  `--check-runner`.** With the flag, the host `arbox` process serves a socket
+  that is mounted into the container, plus a read-only view of the checks'
+  scratch dirs. Through it, `arbox-check run` starts a sibling container from a
+  fixed template: no network, the workspace and toolchain read-only, one
+  writable scratch dir, all capabilities dropped, and memory, CPU, process,
+  and time limits. Nothing else is mounted in a check: no credentials, agent
+  state, or sockets. The socket is still a path from the container to a host
+  process that starts containers, so it stays opt-in and per-invocation.
+  `--check-ro PATH` adds a host directory of your choosing, read-only, to
+  every check; target code can read all of it. See
+  [Sandboxed checks](#sandboxed-checks---check-runner).
 - **Host UID/GID are mirrored** so files written from the container are owned
   by you on the host.
 - **The container uses host networking** (`--network host`) because coding
@@ -220,7 +232,7 @@ with chromium + firefox baked in (~700 MB just for the browsers), and all five
 coding agents (claude, codex, opencode, agy, grok). Subsequent launches reuse the per-host
 image tag, which is `arbox:<ubuntu-codename>-uid<uid>-<dockerfile-hash>`.
 The build-content hash is the trailing 8 hex chars; editing the embedded
-Dockerfile or Codex clipboard wrapper changes the hash, which makes the next launch verb
+Dockerfile, Codex clipboard wrapper, or `arbox-check` client changes the hash, which makes the next launch verb
 notice the missing tag and rebuild automatically. `arbox clean` wipes every
 image with your host's prefix, including stale ones from earlier Dockerfile
 revisions.
@@ -248,8 +260,8 @@ clear message.
 | `arbox update`                  | Refresh the baked-in agents (claude, codex, opencode, agy, grok) to their latest published versions, rebuilding only the agent layers (quick — the apt/node/playwright layers stay cached). Builds the image from scratch if it doesn't exist yet. |
 | `arbox update --force`          | Full clean rebuild of the entire image (`--no-cache`): re-runs apt, node, the Playwright browser downloads, everything. |
 | `arbox install-nvidia-container-toolkit` | Install the NVIDIA Container Toolkit on an Ubuntu host (apt via sudo, every step printed first), the piece `--gpu` needs for an NVIDIA GPU. Also choice (2) of the menu `--gpu` shows when it is missing. See [NVIDIA](#nvidia). |
-| `arbox status`                  | Show host facts, mount layout, image presence, network mode, whether the wrangler and gh config dirs are bound, and detected host audio, USB serial devices, Wayland socket, and GPU nodes. Works outside a git repository (skips the workspace mount in that case). |
-| `arbox clean`                   | Remove every arbox image whose tag has the current host's prefix. |
+| `arbox status`                  | Show host facts, mount layout, image presence, network mode, whether the wrangler and gh config dirs are bound, detected host audio, USB serial devices, Wayland socket, and GPU nodes, and the check runner. Works outside a git repository (skips the workspace mount in that case). |
+| `arbox clean`                   | Remove every arbox image whose tag has the current host's prefix, after removing check containers and `~/.arbox/run` / `~/.arbox/checks` dirs left by `--check-runner` sessions that are no longer running. |
 
 **arbox options go before the verb. Everything after the verb belongs to the
 verb**, verbatim — arbox parses none of it, not even `--help`:
@@ -747,6 +759,393 @@ gpu:     /dev/dri/renderD128 (bound only with --gpu); NVIDIA driver 580.65.06 pr
 `--gpu` is Linux-only. It errors out immediately on both Windows and macOS,
 since Docker Desktop's VM has no DRM passthrough on either.
 
+### Sandboxed checks (`--check-runner`)
+
+`arbox --check-runner` lets the session run target code — builds, tests,
+fixtures — in a throwaway container per command, instead of in the session
+container that holds your agent's credentials.
+
+#### Why
+
+An agent has to run the code it works on, and running a project runs more
+than the project. `cargo test` executes every `build.rs` and proc macro in
+the dependency tree before it reaches a test; `npm test` runs whatever the
+package scripts say. In a plain `arbox claude` session all of that executes
+in the agent's own container, with everything the agent has:
+
+- **The agent's login.** `~/.claude` is mounted read-write.
+- **The network.** Host networking, so a stolen login can be sent anywhere.
+- **Write access to the workspace and `~/.cargo`.** Enough to plant
+  something that runs later, in the next build or in your host shell.
+
+That is the accepted trade-off for a project you trust. It is a poor one
+when you cannot vouch for the code: auditing someone else's repository,
+reviewing an external pull request, trying an unfamiliar dependency, or
+feeding a parser hostile fixtures. One malicious build script is enough.
+
+With `--check-runner` the agent stays where it is, and each command it hands
+to `arbox-check run` goes to a separate container that has none of the
+three: no network, no credentials, and nothing writable except its own
+scratch dir and a private `/tmp`. The code still builds and its tests still
+run; there is nothing for it to steal and nowhere to send it.
+
+The flag changes where target code runs, not what the agent can do. The
+agent keeps its login and the network, and it uses the runner only when told
+to. This protects against code that is executed, not against instructions
+the agent reads in the repository.
+
+#### Example: testing a repository you do not trust
+
+By hand first, from a shell in the sandbox:
+
+1. Start a session with the runner. arbox options go before the verb:
+
+   ```bash
+   cd ~/code/third-party-project
+   arbox --check-runner bash
+   ```
+
+2. Download the dependencies. Checks have no network, so whatever a build
+   needs must already be on disk:
+
+   ```bash
+   cargo fetch          # downloads into ~/.cargo; compiles nothing
+   ```
+
+3. Run the tests in a check:
+
+   ```bash
+   arbox-check run --scratch t1 --cwd "$PWD" -- cargo test
+   ```
+
+   Output streams back and the exit status is the command's own, as if it
+   had run in place. `--cwd` puts the check in the project; without it a
+   check starts in its scratch dir. The workspace is read-only, so build
+   output goes to the scratch dir, where `CARGO_TARGET_DIR` points.
+
+4. Read what the check wrote. The session sees every scratch dir read-only:
+
+   ```bash
+   ls "$ARBOX_CHECK_SCRATCH_ROOT/t1"
+   ```
+
+5. Try the walls. The first three fail, the last succeeds:
+
+   ```bash
+   arbox-check run --scratch t1 -- curl -sS -m 5 https://example.com   # no network
+   arbox-check run --scratch t1 -- ls ~/.claude                        # no credentials are mounted
+   arbox-check run --scratch t1 --cwd "$PWD" -- touch planted          # the workspace is read-only
+   arbox-check run --scratch t1 -- touch kept                          # the scratch dir is writable
+   ```
+
+   [`arbox-check verify`](#verifying-the-sandbox-arbox-check-verify) runs
+   these tests and many more in one command.
+
+With an agent, start `arbox --check-runner claude` instead and tell it to use
+the runner; nothing makes it do so on its own. In the first prompt, for
+example:
+
+> Run every build, test, and script from this repository through
+> `arbox-check run --scratch <id> --cwd <dir> -- <command>`, never directly.
+> Fetch dependencies first; checks have no network. `arbox-check describe`
+> lists what the sandbox allows.
+
+#### The check container
+
+```bash
+arbox --check-runner claude
+# inside, the agent (or you) runs:
+arbox-check run --scratch h1 --cwd "$PWD" -- cargo test
+arbox-check run --scratch h1 --cwd "$PWD/crates/core" --timeout 120 -- cargo test parser
+printf 'fixture' | arbox-check run --scratch h2 -- sh -c 'cat > input && ./parse input'
+arbox-check describe
+```
+
+Each `arbox-check run` starts a sibling container from the session's image,
+built by the host `arbox` process from a fixed template:
+
+| | |
+|---|---|
+| Network | none (`--network none`; a private loopback only) |
+| Host names | none resolve: there is no DNS. `--host NAME` maps a name to the check's own loopback |
+| Read-only | the workspace, an out-of-tree git common dir, `~/.rustup`, `~/.cargo`, any `--check-ro` dir, the image's root filesystem |
+| Writable | the check's scratch dir `~/.arbox/checks/<session>/<id>/` (`HOME` is `<scratch>/home`, `CARGO_TARGET_DIR` is `<scratch>/target`) and a private 512 MiB `/tmp` |
+| Working directory | the check's scratch dir, or `--cwd DIR` for a directory inside the workspace or the scratch |
+| Not present | agent state and credentials, `~/.gitconfig`, the Wayland and audio sockets, devices, the runner socket |
+| Environment | the image's defaults, `HOME`, `LANG`, `CARGO_NET_OFFLINE=true`, `CARGO_TARGET_DIR`, and `--env NAME=VALUE`; nothing from the session or the host |
+| Privileges | your uid:gid, all capabilities dropped, `no-new-privileges` (the image's sudo cannot elevate) |
+| Limits | memory 2048 MiB, 512 processes, 2 CPUs, 600 s, 1 GiB per file by default; a request may raise them up to 8192 MiB, 4096 processes, the host's cores, and 3600 s |
+| `--browser` | 4096 MiB and 2048 processes by default, and a 1 GiB `/dev/shm`, for headless Chromium and Firefox from the image's Playwright |
+
+At most four checks run at once; more wait for a slot. Every check is a
+separate container with its own cgroup, PID namespace, `/tmp` and loopback,
+so parallel checks cannot see, starve, or out-of-memory each other or the
+session. `arbox-check` streams the check's output, forwards stdin when it is
+not a terminal, and exits with the check's status; a timeout exits 124, an
+out-of-memory kill 137, and a refused request 125. The protocol and threat
+model are in [src/arbox-check.md](src/arbox-check.md).
+
+Checks with the same `--scratch` id share that dir, so one id's build cache
+carries over between its own checks. The session sees every scratch dir
+read-only, which is how it reads a check's output. Only checks can write
+there, so the session cannot plant a symlink that the runner would then
+mount. When the session ends, its check containers and scratch dirs are
+removed; `--keep-scratch-dirs` keeps the scratch for post-mortem debugging
+and prints where it is. If `arbox` itself is killed, `arbox clean` removes
+what the session left behind.
+
+Dependencies are not fetched: a check can use only what is already present,
+such as crates in the `~/.cargo` registry or an existing `node_modules`. Disk
+use in scratch is capped per file only.
+
+Browser tests run headless with `--browser`. A dev server the test starts
+listens on the check's own loopback, so server, browser, and page share that
+one container and its memory cap.
+[Checking the browser](#checking-the-browser) shows how to run a project
+that way and take a screenshot of it.
+
+`--check-runner` is Linux-only. It errors out immediately on Windows and
+macOS. `arbox status` shows it on its `checks:` line.
+
+#### More read-only dirs for checks (`--check-ro`)
+
+A check sees the workspace and the Rust toolchain and nothing else of your
+host. A tool that keeps what it needs somewhere else, such as runtimes it
+downloaded into `~/.local/share`, finds nothing there. `--check-ro PATH`
+(repeatable, before the verb, only with `--check-runner`) mounts a host
+directory read-only at the same path in every check of the session:
+
+```bash
+arbox --check-runner --check-ro ~/.local/share/approck claude
+```
+
+You choose the directories when the session starts. A request from inside
+cannot add or change one, and the session container itself gets nothing from
+this flag. Every launch prints what it resolved, on stderr:
+
+```
+arbox: read-only in every check: /home/jason/.local/share/approck
+```
+
+Target code can read everything under a `--check-ro` dir, so a launch stops
+before any image build when the path:
+
+- is missing or not a directory;
+- is the home directory or contains it;
+- is, contains, or lies inside a credential or agent-state path: the agents'
+  state dirs, the wrangler and gh config dirs, `~/.gitconfig`, `~/.ssh`,
+  `~/.arbox`;
+- lies inside a directory the session can write (the workspace, `~/.cargo`,
+  a `--rw` path). The session could swap such a path for a symlink before a
+  check starts, and Docker would then mount whatever the symlink points to.
+
+That list knows arbox's own credential paths, not every secret on your
+machine: name only directories you would hand to untrusted code.
+
+A check's `HOME` is its scratch dir, so a tool that looks for the directory
+under `$HOME` has to be pointed at it, usually with one `--env`:
+
+```bash
+arbox-check run --scratch t1 --cwd "$PWD" --env XDG_DATA_HOME="$HOME/.local/share" -- <command>
+```
+
+#### Checking the browser
+
+To see that a browser works inside the sandbox, run the project itself in a
+check and take a screenshot of it. Use the project's own server, not a
+stand-in that serves its files: the point is to see the real application
+answer. Server and browser have to share one check, because every check has
+its own loopback. From a `--check-runner` session, in the project's
+directory:
+
+1. Start the server and take the screenshot in one check. Fill in the
+   command that starts the project and the port it listens on:
+
+   ```bash
+   arbox-check run --scratch web --browser --cwd "$PWD" -- sh -c '
+     <start command> >"$HOME/server.log" 2>&1 &
+     for _ in $(seq 60); do
+       curl -fs -o /dev/null http://127.0.0.1:<port>/ && break
+       sleep 0.5
+     done
+     playwright screenshot --browser chromium http://127.0.0.1:<port>/ "$HOME/page.png"'
+   echo "exit status: $?"
+   ```
+
+   Exit status 0 means the server started, the browser reached it, and a
+   picture was written. In a check `HOME` is `<scratch>/home`.
+
+2. Confirm the picture exists, and read the server's log when it does not.
+   The session sees the scratch dir read-only:
+
+   ```bash
+   ls -l "$ARBOX_CHECK_SCRATCH_ROOT/web/home"     # page.png and server.log
+   ```
+
+3. Look at the picture; it should show the project's own start page. The
+   path is the same on the host while the session runs, so an image viewer
+   there can open it. To keep the picture, copy it into the workspace:
+   scratch dirs are removed when the session ends, unless it was started
+   with `--keep-scratch-dirs`.
+
+   ```bash
+   cp "$ARBOX_CHECK_SCRATCH_ROOT/web/home/page.png" .
+   ```
+
+What usually stops a project from starting in a check:
+
+- **Missing dependencies.** Nothing is downloaded; install them before the
+  session.
+- **Writes beside the source.** The workspace is read-only. A server that
+  writes a cache or build output next to its code needs the project copied
+  into the scratch dir inside the check, and started there.
+- **A build step.** Build in an earlier check with the same `--scratch` id,
+  so the server starts within the wait.
+- **Settings from the environment.** Nothing is inherited; pass each one
+  with `--env NAME=VALUE`.
+- **Another service.** A database or backend has to start in the same
+  check: there is no network to reach one elsewhere, and no Docker to start
+  one as a container. The image carries PostgreSQL 17 with pgvector, Redis,
+  and RustFS for this (`initdb`, `pg_ctl`, `postgres`, `redis-server`,
+  `rustfs`). Keep the data directory in scratch, so the load runs once per
+  `--scratch` id, and listen on `127.0.0.1` only.
+- **A host name.** A check has no DNS, so a server that has to be reached by
+  name, such as the host its TLS certificate is issued for, does not resolve.
+  `--host NAME` (repeatable) maps the name to the check's own loopback:
+  `arbox-check run --host app.example.test ...`.
+
+With an agent, the same as one prompt:
+
+> Check that this project runs in the sandbox browser. First read its own
+> files and tell me the command that starts it, the port it listens on, and
+> what it needs to start. Then, in one `arbox-check run --browser` with
+> `--cwd` set to the project, start the project's own server in the
+> background (not a stand-in static server), wait for its port, and take a
+> screenshot with `playwright screenshot --browser chromium`, written under
+> `$HOME`. Read the PNG and tell me what it shows. If the server does not
+> start, show me its log and say what is missing.
+
+`arbox-check verify --browser` tests the browser without a project: it
+serves a static page inside a check and takes a screenshot of it in Chromium
+and Firefox.
+
+#### Verifying the sandbox (`arbox-check verify`)
+
+`arbox-check verify` checks that the controls above actually hold on your
+host, by testing them rather than reading configuration. Docker version,
+kernel, cgroup setup and AppArmor all vary between hosts.
+
+```bash
+arbox --check-runner run arbox-check verify             # from the host, one line
+arbox --check-runner run arbox-check verify --browser   # also Chromium and Firefox
+arbox-check verify                                       # inside any --check-runner session
+```
+
+It first checks that the session sees the checks root read-only, then starts
+real checks through the normal request path:
+
+- A probe check that inspects itself:
+  - network: interfaces, outbound TCP, DNS, loopback;
+  - filesystem: the read-only mounts and root filesystem, writable scratch,
+    the `/tmp` size, other checks' scratch dirs;
+  - what must be absent: credentials and agent state, socket files, devices,
+    and any env var not on the expected list;
+  - privileges: capabilities, `no_new_privs`, seccomp, AppArmor, the uid,
+    `sudo`;
+  - limits: the cgroup values, `RLIMIT_FSIZE`, and its own PID namespace.
+- Checks that trip each limit: a 2-second timeout, a 64 MiB memory cap, a
+  32-process cap.
+- With `--browser`: a probe of a `--browser` check (including `/dev/shm`),
+  and a screenshot of a loopback page in both browsers.
+
+It prints one `PASS` / `FAIL` / `SKIP` line per check. The exit status is 0
+when nothing failed, 1 otherwise, and 125 when the session has no runner.
+`SKIP` means a probe does not apply on this host, for example with AppArmor
+off or swap accounting disabled. A socket file inside the workspace or
+another read-only mount counts as a failure (for example git's fsmonitor
+daemon at `.git/fsmonitor--daemon.ipc`), because a read-only mount does not
+stop `connect()`: a check could reach that host process.
+
+#### Recipe: Cloudflare's security-audit skill
+
+The [security-audit skill](https://github.com/cloudflare/security-audit-skill)
+executes target code (build probes, hunting checks, candidate validation)
+only inside a sandbox with no external network, an allowlisted environment,
+a read-only target and toolchain, scratch-only writes, and resource limits.
+Without one it keeps every lead that needs execution as `needs_validation`.
+`arbox-check` provides those controls. To audit one project:
+
+1. Install the skill where the agent finds it. For Claude Code that is
+   `~/.claude/skills/security-audit/`, which `arbox claude` mounts with the
+   rest of `~/.claude`.
+
+2. On the host, in the project to audit, check once that the sandbox holds
+   on this machine, then start the session:
+
+   ```bash
+   mkdir -p ~/security-audit-skill
+   cd ~/code/some-project
+   arbox --check-runner run arbox-check verify
+   arbox --check-runner --rw ~/security-audit-skill claude
+   ```
+
+   `--rw ~/security-audit-skill` keeps the skill's default output dir
+   (`~/security-audit-skill/<repo>/run-<N>`), which is not otherwise mounted
+   and would be lost when the container exits.
+
+3. Ask for the audit and name the sandbox in the first prompt:
+
+   > /security-audit Run a full security audit of this codebase. Run all
+   > target code only through
+   > `arbox-check run --scratch <agent-id> --cwd <dir> -- <command>`, and
+   > read `arbox-check describe` for the sandbox controls. Use each hunter's
+   > or verifier's agent id as its `--scratch` id.
+
+   The skill is guidance by default: it runs its whole workflow and writes a
+   report only when asked explicitly for an audit, so say "full". Its default
+   profile is `standard`. For a first look, add "profile quick", or name the
+   paths or the diff to audit; both report partial coverage.
+
+4. Read the results on the host, in
+   `~/security-audit-skill/<repo>/run-<N>/`: `REPORT.md` first, with the
+   records behind it in `findings.json`.
+
+Two cases need more in the first prompt:
+
+- **One project in a monorepo.** Start the session in the project's
+  directory. The workspace is the git toplevel, so the whole repository is
+  mounted, and the skill audits all of it unless the prompt scopes the run:
+  "Run a full security audit of `apps/web` only". The report then lists the
+  rest as out of scope.
+
+- **A project that runs in a browser.** Tell the skill how to start it and
+  how a browser check has to be built in this sandbox. Add to the prompt:
+
+  > The app in `apps/web` starts with `<start command>` and listens on
+  > `127.0.0.1:<port>`. For a browser check, use one
+  > `arbox-check run --browser` whose command starts that server in the
+  > background (the project's own server, not a stand-in static server),
+  > waits for the port, and drives headless Chromium with the image's
+  > `playwright`. Server and browser must share one check: each check has
+  > its own loopback. Pipe scripts in on stdin and write screenshots under
+  > `$HOME`. If the server has to write beside its source, copy the project
+  > into the scratch dir inside the check and start it there.
+
+  [Checking the browser](#checking-the-browser) has the shape of such a
+  check and what usually stops a project from starting in one. Run it once
+  by hand before the audit.
+
+How the pieces fit:
+
+- Each agent's scratch is `$ARBOX_CHECK_SCRATCH_ROOT/<id>/`, read-only from
+  the session; the skill's promotion step copies evidence from there into
+  its own `agents/<id>/artifacts/`. Input fixtures go in on stdin.
+- Parallel hunters cannot interfere: each check has its own container,
+  cgroup limits, `/tmp`, and loopback.
+- Nothing downloads dependencies: the skill does not fetch them and checks
+  have no network. A check that needs a build can run only when its
+  dependencies are already on disk.
+
 ### Auth profiles (`--profile`)
 
 By default each agent uses its standard host location, so arbox shares your
@@ -1008,7 +1407,8 @@ Files created inside the container will appear to be owned by UID/GID 1000 in th
 2. `host::require_supported_distro()` rejects non-Ubuntu hosts for now;
    launch verbs additionally call `host::require_git()` to demand a workspace.
 3. `image::ensure_built()` derives the image tag from the host codename, uid,
-   and an 8-char hash of the embedded Dockerfile and Codex wrapper
+   and an 8-char hash of the embedded Dockerfile, Codex wrapper, and
+   `arbox-check` client
    (`arbox:<codename>-uid<uid>-<hash>`). When either file changes, the tag
    changes, so missing-image detection automatically triggers a rebuild on
    the next launch.
@@ -1016,10 +1416,10 @@ Files created inside the container will appear to be owned by UID/GID 1000 in th
    its one genuinely expensive layer, the ~700 MB Playwright browser
    download. Only that layer's hard prerequisites precede it: an apt layer
    holding the browsers' shared libraries, then pinned Node. The
-   main apt set (build tools, database clients, serial, audio and Wayland/
-   Mesa GUI userspace, fonts, agent ergonomics) and
-   the pinned uv, deno, bun, pnpm, wrangler, gh, and graphify installs all
-   come after (architecture chosen from BuildKit's
+   main apt set (build tools, database clients and servers, serial, audio
+   and Wayland/Mesa GUI userspace, fonts, agent ergonomics) and
+   the pinned uv, deno, bun, pnpm, wrangler, gh, graphify, and RustFS
+   installs all come after (architecture chosen from BuildKit's
    `TARGETARCH`), so adding a package or bumping a tool leaves the browsers
    cached. Below that it bakes in the coding agents, mirrors the host
    user/group, and orders `PATH` so `/usr/local/bin` (the baked agents) wins
@@ -1048,7 +1448,10 @@ Files created inside the container will appear to be owned by UID/GID 1000 in th
    /dev/snd` (see [Audio](#audio---audio---voice)), `--serial` adds `--device` for each USB
    serial node (see [USB serial](#usb-serial---serial)), and `--ssh-agent`
    adds the agent socket plus `~/.ssh/known_hosts` and `~/.ssh/config`
-   read-only (see [SSH agent](#ssh-agent---ssh-agent)).
+   read-only (see [SSH agent](#ssh-agent---ssh-agent)). `--check-runner`
+   starts the check runner and adds its socket and the read-only checks root
+   (see [Sandboxed checks](#sandboxed-checks---check-runner)); `--check-ro`
+   adds read-only dirs to the checks, not to this container.
 
 ## Customization
 
@@ -1058,7 +1461,7 @@ Most behavior is controlled by what's on your host:
 - The container user and home directory come from `getpwuid_r`, not from
   `$USER` or `$HOME`.
 - The current directory selects the git workspace to mount.
-- Editing `src/Dockerfile` or `src/codex-wayland.py` invalidates the cached image tag automatically;
+- Editing `src/Dockerfile`, `src/codex-wayland.py`, or `src/arbox-check.py` invalidates the cached image tag automatically;
   the next launch verb rebuilds with no extra flags.
 - The agents (claude, codex, opencode, agy, grok) are pinned to `@latest` at build time,
   but Docker's layer cache keys on the literal `RUN` command — not on what

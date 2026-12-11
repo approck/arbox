@@ -24,8 +24,9 @@ enum BuildMode {
 }
 
 /// 8-hex-char fingerprint of the embedded build inputs. Mixed into the
-/// image tag so that editing the Dockerfile or Codex wrapper automatically
-/// invalidates the cached image so the next launch verb rebuilds.
+/// image tag so that editing the Dockerfile, the Codex wrapper, or the
+/// `arbox-check` client automatically invalidates the cached image so the
+/// next launch verb rebuilds.
 /// SipHash-1-3 with a fixed key is plenty for a
 /// "did the bytes change" check.
 fn dockerfile_hash() -> String {
@@ -179,9 +180,13 @@ fn build_with_args(host: &HostContext, t: &str, mode: BuildMode) -> Result<()> {
 
 /// Remove every arbox image for the current host. This includes the
 /// currently-tagged image and any stale ones from earlier Dockerfile
-/// revisions (whose tags differ only in the dockerfile_hash suffix).
+/// revisions (whose tags differ only in the dockerfile_hash suffix). Check
+/// containers and runner dirs left by a killed `--check-runner` session go
+/// first, since a stopped container still pins its image.
 pub fn clean() -> Result<()> {
     let host = host::detect()?;
+    #[cfg(target_family = "unix")]
+    crate::check_runner::clean_stale(&host.home)?;
     let prefix = tag_prefix(&host);
 
     let listing = Command::new("docker")
@@ -339,6 +344,7 @@ pub fn print_status(profile: Option<&str>, mounts: &crate::launch::MountOverride
         "ssh:     {}",
         crate::launch::detect_ssh_agent(&host).summary()
     );
+    println!("checks:  {}", crate::launch::check_runner_summary());
     Ok(())
 }
 
@@ -347,15 +353,13 @@ mod build_input_tests {
     use super::*;
 
     #[test]
-    fn image_fingerprint_changes_with_either_embedded_file() {
+    fn image_fingerprint_changes_with_any_embedded_file() {
         let original = dockerfile_hash();
-        let mut changed = BUILD_FILES;
-        changed[1].1 = "modified Codex wrapper";
-        assert_ne!(original, build_files_hash(&changed));
-
-        let mut changed = BUILD_FILES;
-        changed[0].1 = "modified Dockerfile";
-        assert_ne!(original, build_files_hash(&changed));
+        for i in 0..BUILD_FILES.len() {
+            let mut changed = BUILD_FILES;
+            changed[i].1 = "modified";
+            assert_ne!(original, build_files_hash(&changed), "{}", BUILD_FILES[i].0);
+        }
         assert_eq!(original.len(), 8);
     }
 }

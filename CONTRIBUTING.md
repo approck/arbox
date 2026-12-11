@@ -49,8 +49,9 @@ python3 -B -m unittest discover -s tests -p 'test_*.py'
   abstractions all need to earn their keep.
 - **Match the existing module layout.** `host` collects host facts, `git`
   resolves workspace paths, `image` builds and inspects Docker images,
-  `launch` orchestrates container execution, and small parser modules stay
-  focused.
+  `launch` orchestrates container execution, `check_runner` serves
+  `--check-runner`'s socket and builds check containers, and small parser
+  modules stay focused.
 
 ## Tests
 

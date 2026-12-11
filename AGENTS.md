@@ -54,7 +54,7 @@ Do NOT start with grep searches. The README is the documentation index.
 
 ## CREATE OR MODIFY CODE
 
-- Match the existing module layout: `host` collects host facts, `git` resolves workspace paths, `image` builds and inspects Docker images, `launch` orchestrates container execution, `dockerfile`/`osrelease`/`passwd`/`path` stay small and focused.
+- Match the existing module layout: `host` collects host facts, `git` resolves workspace paths, `image` builds and inspects Docker images, `launch` orchestrates container execution, `check_runner` serves `--check-runner`'s socket and builds check containers (its protocol and threat model are in `src/arbox-check.md`), `dockerfile`/`osrelease`/`passwd`/`path` stay small and focused.
 - Anything that hands the container new host access (a device, a socket, a mount) MUST follow the existing opt-in pattern: a `--flag` in `src/main.rs`, a `*Access` struct in `src/launch.rs` with `detect_*` (pure, never errors), `require_*` (bails when the flag finds nothing), `apply(&mut Command)`, and `summary()`, a line in `arbox status` (`src/image.rs`), a `README.md` security-model bullet plus a flag section, and a test asserting the exact docker flags emitted. `AudioAccess` (`--voice`) and `SerialAccess` (`--serial`) are the reference shapes.
 - Remember `--user uid:gid` drops supplementary groups: any 0660 device node needs `--group-add` for its owning gid or it is unopenable inside the container.
 - Nothing is mounted or bound by default beyond what the README's security model lists. Widening the default is a security-posture change: stop and ask before doing it.
@@ -139,6 +139,8 @@ Everything downloaded into the image is pinned by an `ARG <NAME>_VERSION=` line 
 | `WRANGLER_VERSION` | Cloudflare Workers CLI, via npm. | https://registry.npmjs.org/wrangler/latest |
 | `GH_VERSION` | GitHub CLI, from GitHub releases. | https://api.github.com/repos/cli/cli/releases/latest |
 | `GRAPHIFY_VERSION` | graphify, via uv from PyPI (package `graphifyy`). Needs a Python the host codename ships or uv can fetch. | https://pypi.org/pypi/graphifyy/json |
+| `PG_MAJOR` | PostgreSQL major for the server and client, from apt.postgresql.org. A major, not a full version: packages float within it. | https://www.postgresql.org/support/versioning/ |
+| `RUSTFS_VERSION` | RustFS object store, from GitHub releases, for checks that need one. Bump `RUSTFS_SHA256_AMD64` and `RUSTFS_SHA256_ARM64` with it, from the release's `SHA256SUMS`. | https://api.github.com/repos/rustfs/rustfs/releases/latest |
 
 Rules for re-pinning:
 

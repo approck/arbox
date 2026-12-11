@@ -106,6 +106,30 @@ struct Cli {
     #[arg(long = "ssh-agent")]
     ssh_agent: bool,
 
+    /// Let this session run target code in throwaway sibling containers:
+    /// inside, `arbox-check run --scratch ID -- CMD` starts one with no
+    /// network, the workspace and toolchain read-only, a private writable
+    /// scratch dir, and memory/CPU/process/time limits. For running untrusted
+    /// builds and tests (e.g. under a security-audit skill). Off by default,
+    /// because it mounts a socket to a host process that starts containers.
+    /// Linux only.
+    #[arg(long = "check-runner")]
+    check_runner: bool,
+
+    /// Keep the --check-runner scratch dirs (~/.arbox/checks/<session>/) when
+    /// the session ends, for post-mortem debugging. They are deleted by
+    /// default; `arbox clean` removes kept ones.
+    #[arg(long = "keep-scratch-dirs", requires = "check_runner")]
+    keep_scratch_dirs: bool,
+
+    /// Also mount HOST_PATH read-only in every check of a --check-runner
+    /// session (repeatable). For what a check needs beyond the workspace and
+    /// the Rust toolchain, such as a tool's downloaded runtimes. Target code
+    /// can read everything under it, so the home directory, credential and
+    /// agent-state paths, and paths the session can write are refused.
+    #[arg(long = "check-ro", value_name = "PATH", requires = "check_runner")]
+    check_ro: Vec<PathBuf>,
+
     // Per-agent state mounts. Each agent verb mounts its OWN state and
     // nothing else; `graphify` mounts Claude's, since it drives claude; every
     // other verb (bash, run, playwright, deno) mounts none. So
@@ -510,6 +534,9 @@ fn main() -> ExitCode {
         },
         gpu: cli.gpu,
         ssh_agent: cli.ssh_agent,
+        check_runner: cli.check_runner,
+        keep_scratch_dirs: cli.keep_scratch_dirs,
+        check_ro: cli.check_ro,
         mounts,
     };
     warn_misplaced_options(&cli.cmd);
@@ -642,6 +669,34 @@ mod tests {
         assert_eq!(
             passthrough(parse(&["claude", "--", "--resume"]).cmd),
             ["--resume"]
+        );
+    }
+
+    /// `--keep-scratch-dirs` only means something with a check runner, so on
+    /// its own it is a usage error rather than a silent no-op.
+    #[test]
+    fn keep_scratch_dirs_needs_check_runner() {
+        assert!(Cli::try_parse_from(["arbox", "--keep-scratch-dirs", "claude"]).is_err());
+        let cli = parse(&["--check-runner", "--keep-scratch-dirs", "claude"]);
+        assert!(cli.check_runner && cli.keep_scratch_dirs);
+    }
+
+    /// `--check-ro` adds mounts to checks, so without a check runner it is a
+    /// usage error too. It repeats, like `--ro`.
+    #[test]
+    fn check_ro_needs_check_runner() {
+        assert!(Cli::try_parse_from(["arbox", "--check-ro", "/opt/tools", "claude"]).is_err());
+        let cli = parse(&[
+            "--check-runner",
+            "--check-ro",
+            "/opt/tools",
+            "--check-ro",
+            "/opt/data",
+            "claude",
+        ]);
+        assert_eq!(
+            cli.check_ro,
+            [PathBuf::from("/opt/tools"), PathBuf::from("/opt/data")]
         );
     }
 
