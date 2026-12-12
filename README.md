@@ -153,7 +153,14 @@ or a process that you intentionally gave access to your mounted credentials.
   `--disable-dev-shm-usage` on every Playwright launch.
 - **Inside the container, agents run with `--dangerously-skip-permissions` /
   `--dangerously-bypass-approvals-and-sandbox`.** This is intentional: the
-  Docker boundary and explicit mount list are the sandbox.
+  Docker boundary and explicit mount list are the sandbox. Claude Code is
+  also set never to wait on a person, so an unattended session doesn't stall
+  overnight: its dangerous-`rm` prompt is off
+  (`CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS=1` in the image), and
+  any other prompt bypass mode keeps, such as an `ask` rule in your own
+  settings, is refused instead of asked
+  (`permissions.denyInsteadOfPrompting`, via `--settings`, this session
+  only).
 
 The host kernel still trusts Docker and the container runtime. This project
 defends against common development-agent accidents and many malicious
@@ -233,7 +240,7 @@ clear message.
 
 | Command                         | Description |
 |---------------------------------|-------------|
-| `arbox [OPTIONS] claude ARGS...` | Run Claude Code with `--dangerously-skip-permissions`. Binary baked into image; `~/.claude` + `~/.claude.json` mount from the host, and no other agent's state does. With `--voice`, starts with voice mode already enabled. |
+| `arbox [OPTIONS] claude ARGS...` | Run Claude Code with `--dangerously-skip-permissions` and prompts turned into refusals (see the security model). Binary baked into image; `~/.claude` + `~/.claude.json` mount from the host, and no other agent's state does. With `--voice`, starts with voice mode already enabled. |
 | `arbox [OPTIONS] codex ARGS...` | Run Codex CLI with `--dangerously-bypass-approvals-and-sandbox`. Interactive Wayland sessions use a pseudoterminal wrapper for Ctrl+V text and image paste. Binary baked into image; `~/.codex` mounts from the host, and no other agent's state does. |
 | `arbox [OPTIONS] opencode ARGS...` | Run the OpenCode TUI. Binary baked into image; `~/.config/opencode` (config) and `~/.local/share/opencode` (auth in `auth.json`, sessions) mount from the host, and no other agent's state does. Host-local providers like Ollama on `localhost:11434` work via host networking on Linux; on Windows and macOS, Docker Desktop reaches them only with its opt-in host-networking feature enabled. |
 | `arbox [OPTIONS] agy ARGS...`   | Run Google Antigravity's `agy` CLI. Binary baked into image; `~/.gemini` and `~/.config/antigravity` mount from the host, and no other agent's state does. First-time auth uses agy's SSH-style URL+code flow since libsecret isn't reachable inside the container. |
@@ -380,9 +387,11 @@ arbox --voice claude                  # voice mode already on; hold space to tal
 Claude Code has no voice CLI flag — voice is a setting (`voice.enabled`) that
 `/voice` writes into `~/.claude/settings.json`, and that file is mounted from
 the host, so toggling it inside the box would flip voice on for your host's
-claude too. `--voice` instead passes `--settings '{"voice":{"enabled":true}}'`,
-which layers onto the effective settings for that run only and leaves your
-`voice.mode` (hold vs tap) preference alone. That is the whole difference
+claude too. `--voice` instead adds `"voice":{"enabled":true}` to the JSON
+`arbox claude` always passes via `--settings` (see the
+[security model](#security-model)), which layers onto the effective settings
+for that run only and leaves your `voice.mode` (hold vs tap) preference
+alone. That is the whole difference
 between the two flags; the audio binding below is identical.
 
 arbox binds whichever of these the host actually has:

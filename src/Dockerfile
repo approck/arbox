@@ -514,6 +514,16 @@ ENV ARBOX_INSIDE=1
 ENV DISABLE_AUTOUPDATER=1
 ENV DISABLE_INSTALLATION_CHECKS=1
 
+# Bypass mode still asks before an `rm` it judges dangerous (a critical path,
+# a mounted drive path). Unanswered, that
+# prompt times out into a denial and claude stops to ask how to go on, which
+# leaves an unattended box idle until morning. The container and its mount
+# list are the sandbox, so the prompt is off. Claude reads this only from its
+# launch environment, not from a settings `env` block, hence ENV here; the
+# other prompts bypass mode keeps are refused via `arbox claude`'s injected
+# `--settings` (src/launch.rs, CLAUDE_SETTINGS).
+ENV CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS=1
+
 # Same posture for opencode: its version is baked into the image and bumped
 # via `arbox update`, so its self-updater must not run in here. Equivalent to
 # `autoupdate: false` in opencode.json, but as an env var it doesn't touch

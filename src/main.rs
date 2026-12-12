@@ -188,7 +188,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
-    /// Run Claude Code (--dangerously-skip-permissions injected).
+    /// Run Claude Code (--dangerously-skip-permissions and no-prompt settings injected).
     ///
     /// Everything after `claude` is forwarded to claude verbatim:
     ///   `arbox claude --resume`, `arbox claude "describe this repo"`.

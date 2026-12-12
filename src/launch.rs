@@ -744,26 +744,40 @@ fn agent_argv(
     argv
 }
 
-/// Claude Code has no `--voice` flag: voice mode is a *setting*
-/// (`voice.enabled`), normally toggled by the `/voice` slash command, which
-/// writes it into `~/.claude/settings.json`. Since that file is bind-mounted
-/// from the host, toggling it inside the box would silently flip voice on for
-/// the host's own claude too. `--settings <json>` instead layers these values
-/// onto the effective settings for this session only, which is exactly the
-/// scope `arbox --voice` implies. Only `enabled` is set, so a user who has
-/// picked `voice.mode: "tap"` keeps whatever their own settings say.
-const CLAUDE_VOICE_SETTINGS: &str = r#"{"voice":{"enabled":true}}"#;
+/// Session-only settings layered on with `--settings <json>`, rather than
+/// written to `~/.claude/settings.json`, which is bind-mounted from the host:
+/// writing them there would change the host's own claude too.
+///
+/// `permissions.denyInsteadOfPrompting`: bypass mode still stops for a few
+/// prompts (an explicit `ask` rule, a connector file transfer). A box left
+/// running unattended would sit on one until morning, so they are refused
+/// instead and claude carries on. The critical-path `rm` prompt is the other
+/// one; `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS` in the Dockerfile
+/// removes it, since claude reads that only from its launch environment.
+///
+/// Voice mode is a *setting* (`voice.enabled`), normally toggled by `/voice`,
+/// so `arbox --voice` sets it here for this session only. Only `enabled` is
+/// set, so a user who has picked `voice.mode: "tap"` keeps their own choice.
+/// One JSON value carries both, because claude takes a single `--settings`.
+const CLAUDE_SETTINGS: &str = r#"{"permissions":{"denyInsteadOfPrompting":true}}"#;
+const CLAUDE_VOICE_SETTINGS: &str =
+    r#"{"permissions":{"denyInsteadOfPrompting":true},"voice":{"enabled":true}}"#;
 
-pub fn run_claude(extra: Vec<String>, opts: Opts) -> Result<ExitCode> {
+/// The flags `arbox claude` puts ahead of the user's trailing args, so an
+/// explicit `arbox claude --settings ...` still wins.
+fn claude_injected(voice: bool) -> [&'static str; 3] {
     // The container IS the sandbox, so granting claude full permissions
     // inside is the correct posture.
-    let mut injected = vec!["--dangerously-skip-permissions"];
-    if opts.voice {
-        // Injected ahead of the user's trailing args, so an explicit
-        // `arbox --voice claude --settings ...` still wins.
-        injected.extend(["--settings", CLAUDE_VOICE_SETTINGS]);
-    }
-    run_agent("claude", &injected, extra, opts)
+    let settings = if voice {
+        CLAUDE_VOICE_SETTINGS
+    } else {
+        CLAUDE_SETTINGS
+    };
+    ["--dangerously-skip-permissions", "--settings", settings]
+}
+
+pub fn run_claude(extra: Vec<String>, opts: Opts) -> Result<ExitCode> {
+    run_agent("claude", &claude_injected(opts.voice), extra, opts)
 }
 
 pub fn run_codex(extra: Vec<String>, opts: Opts) -> Result<ExitCode> {
@@ -2661,6 +2675,29 @@ mod tests {
                 "--dangerously-bypass-approvals-and-sandbox",
                 "exec",
                 "--json",
+            ]
+        );
+    }
+
+    /// The claude argv is the contract: bypass mode plus one `--settings`
+    /// value that switches prompts to refusals, with voice folded into the
+    /// same JSON since claude takes a single `--settings`.
+    #[test]
+    fn claude_injects_bypass_and_no_prompt_settings() {
+        assert_eq!(
+            claude_injected(false),
+            [
+                "--dangerously-skip-permissions",
+                "--settings",
+                r#"{"permissions":{"denyInsteadOfPrompting":true}}"#,
+            ]
+        );
+        assert_eq!(
+            claude_injected(true),
+            [
+                "--dangerously-skip-permissions",
+                "--settings",
+                r#"{"permissions":{"denyInsteadOfPrompting":true},"voice":{"enabled":true}}"#,
             ]
         );
     }
