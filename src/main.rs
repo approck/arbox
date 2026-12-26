@@ -223,7 +223,7 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Run Google Antigravity's `agy` CLI.
+    /// Run Google Antigravity's `agy` CLI (--dangerously-skip-permissions and no-review settings injected).
     ///
     /// The binary is baked into the image; ~/.gemini and
     /// ~/.config/antigravity mount from the host for credential / skill /

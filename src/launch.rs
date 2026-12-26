@@ -803,15 +803,26 @@ pub fn run_opencode(extra: Vec<String>, opts: Opts) -> Result<ExitCode> {
     run_agent("opencode", &[], extra, opts)
 }
 
+/// The flags `arbox agy` puts ahead of the user's trailing args.
+///
+/// `--dangerously-skip-permissions` covers tool permission prompts only: agy
+/// still stops for a person to review artifacts such as implementation plans
+/// unless `artifactReviewPolicy` says otherwise. `--settings` sets that for
+/// this session only, because `~/.gemini` is bind-mounted from the host and
+/// writing it there would change the host's own agy too.
+const AGY_INJECTED: [&str; 3] = [
+    "--dangerously-skip-permissions",
+    "--settings",
+    r#"{"artifactReviewPolicy":"always-proceed"}"#,
+];
+
 pub fn run_agy(extra: Vec<String>, opts: Opts) -> Result<ExitCode> {
-    // No documented `--dangerously-*` / `--yolo` flag for Antigravity yet —
-    // forward args verbatim. The Docker boundary is still the sandbox; agy
-    // itself just runs with whatever approval mode it defaults to. Note
+    // The container IS the sandbox, same posture as claude and codex. Note
     // that libsecret won't work inside the container (no dbus session), so
     // first-time auth typically goes through agy's SSH-style URL+code flow.
     // Under `--profile`, agy's whole ~/.gemini + ~/.config/antigravity move
     // into the profile tree, so whatever it persists there is isolated too.
-    run_agent("agy", &[], extra, opts)
+    run_agent("agy", &AGY_INJECTED, extra, opts)
 }
 
 pub fn run_grok(extra: Vec<String>, opts: Opts) -> Result<ExitCode> {
@@ -2698,6 +2709,28 @@ mod tests {
                 "--dangerously-skip-permissions",
                 "--settings",
                 r#"{"permissions":{"denyInsteadOfPrompting":true},"voice":{"enabled":true}}"#,
+            ]
+        );
+    }
+
+    /// The agy argv is the contract: the permission bypass, plus the
+    /// artifact-review setting that flag does not cover, ahead of user args.
+    #[test]
+    fn agy_injects_bypass_and_no_review_settings() {
+        assert_eq!(
+            agent_argv(
+                "agy",
+                &AGY_INJECTED,
+                vec!["-p".into(), "a prompt".into()],
+                true
+            ),
+            vec![
+                "agy",
+                "--dangerously-skip-permissions",
+                "--settings",
+                r#"{"artifactReviewPolicy":"always-proceed"}"#,
+                "-p",
+                "a prompt",
             ]
         );
     }

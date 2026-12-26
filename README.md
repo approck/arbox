@@ -160,7 +160,10 @@ or a process that you intentionally gave access to your mounted credentials.
   any other prompt bypass mode keeps, such as an `ask` rule in your own
   settings, is refused instead of asked
   (`permissions.denyInsteadOfPrompting`, via `--settings`, this session
-  only).
+  only). Antigravity gets `--dangerously-skip-permissions` too, plus
+  `artifactReviewPolicy: always-proceed` (also via `--settings`), since that
+  flag alone still stops for review of implementation plans. agy itself still
+  blocks commands on its system denylist and honors your own deny rules.
 
 The host kernel still trusts Docker and the container runtime. This project
 defends against common development-agent accidents and many malicious
@@ -243,7 +246,7 @@ clear message.
 | `arbox [OPTIONS] claude ARGS...` | Run Claude Code with `--dangerously-skip-permissions` and prompts turned into refusals (see the security model). Binary baked into image; `~/.claude` + `~/.claude.json` mount from the host, and no other agent's state does. With `--voice`, starts with voice mode already enabled. |
 | `arbox [OPTIONS] codex ARGS...` | Run Codex CLI with `--dangerously-bypass-approvals-and-sandbox`. Interactive Wayland sessions use a pseudoterminal wrapper for Ctrl+V text and image paste. Binary baked into image; `~/.codex` mounts from the host, and no other agent's state does. |
 | `arbox [OPTIONS] opencode ARGS...` | Run the OpenCode TUI. Binary baked into image; `~/.config/opencode` (config) and `~/.local/share/opencode` (auth in `auth.json`, sessions) mount from the host, and no other agent's state does. Host-local providers like Ollama on `localhost:11434` work via host networking on Linux; on Windows and macOS, Docker Desktop reaches them only with its opt-in host-networking feature enabled. |
-| `arbox [OPTIONS] agy ARGS...`   | Run Google Antigravity's `agy` CLI. Binary baked into image; `~/.gemini` and `~/.config/antigravity` mount from the host, and no other agent's state does. First-time auth uses agy's SSH-style URL+code flow since libsecret isn't reachable inside the container. |
+| `arbox [OPTIONS] agy ARGS...`   | Run Google Antigravity's `agy` CLI with `--dangerously-skip-permissions` and artifact review turned off (see the security model). Binary baked into image; `~/.gemini` and `~/.config/antigravity` mount from the host, and no other agent's state does. First-time auth uses agy's SSH-style URL+code flow since libsecret isn't reachable inside the container. |
 | `arbox [OPTIONS] grok ARGS...`  | Run xAI's Grok Build CLI. Binary baked into image; `~/.grok` mounts from the host (token lives in `~/.grok/auth.json`), and no other agent's state does. |
 | `arbox [OPTIONS] bash ARGS...`  | Open an interactive login bash inside the container (args go to `bash -l`, so `arbox bash -c 'cargo test'` works). No agent state is mounted — add `--mount-<agent>` before the verb to run one from the shell. |
 | `arbox [OPTIONS] playwright ARGS...` | Run the Playwright CLI (`test`, `codegen`, `show-report`, …). Image ships Node + Playwright + chromium + firefox. No agent state is mounted. |
