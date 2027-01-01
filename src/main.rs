@@ -112,6 +112,13 @@ struct Cli {
     // `arbox codex` cannot read your Claude credentials or session history,
     // and `arbox bash` starts with no agent credentials at all. These flags
     // override that in either direction, on any verb.
+    /// Mount every coding agent's state dir (`claude`, `codex`, `opencode`,
+    /// `agy`, `grok`), whatever the verb's default, so agents can invoke each
+    /// other as sub-agents. Does not mount `wrangler` or `gh`. Composes with
+    /// `--no-mount-<agent>` (e.g. `-m --no-mount-opencode`).
+    #[arg(short = 'm', long = "mount-agents")]
+    mount_agents: bool,
+
     /// Mount Claude Code's `~/.claude` + `~/.claude.json`, whatever the verb's default.
     #[arg(long = "mount-claude")]
     mount_claude: bool,
@@ -481,6 +488,9 @@ fn main() -> ExitCode {
     };
     // Table-driven so adding an agent means one row here, not a new branch.
     let mut mounts = launch::MountOverrides::default();
+    if cli.mount_agents {
+        mounts.mount_all_agents();
+    }
     for (name, on, off) in [
         ("claude", cli.mount_claude, cli.no_mount_claude),
         ("codex", cli.mount_codex, cli.no_mount_codex),
@@ -583,6 +593,15 @@ mod tests {
         assert!(cli.audio);
         assert!(!cli.voice);
 
+        let cli = parse(&["-m", "--no-mount-opencode", "claude", "-m", "opus"]);
+        assert!(cli.mount_agents);
+        assert!(cli.no_mount_opencode);
+        assert_eq!(passthrough(cli.cmd), ["-m", "opus"]);
+
+        let cli = parse(&["--mount-agents", "bash"]);
+        assert!(cli.mount_agents);
+        assert!(passthrough(cli.cmd).is_empty());
+
         // An arbox option after the verb is NOT an arbox option any more.
         let cli = parse(&["claude", "--voice"]);
         assert!(!cli.voice);
@@ -614,6 +633,7 @@ mod tests {
         assert!(names.contains(&"--voice".to_string()));
         assert!(names.contains(&"--audio".to_string()));
         assert!(names.contains(&"--mount-gh".to_string()));
+        assert!(names.contains(&"--mount-agents".to_string()));
         assert!(!names.contains(&"--help".to_string()));
 
         let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();

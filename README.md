@@ -69,7 +69,8 @@ or a process that you intentionally gave access to your mounted credentials.
   `~/.config/antigravity`, and `arbox grok` mounts `~/.grok`. `arbox
   graphify` mounts Claude's, since graphify drives claude. `arbox bash`,
   `arbox run`, `arbox playwright`, and `arbox deno` mount **none** of them. Override in
-  either direction on any verb with `--mount-<agent>` / `--no-mount-<agent>`
+  either direction on any verb with `--mount-<agent>` / `--no-mount-<agent>`, or
+  `-m` / `--mount-agents` to mount all five agents at once
   (see [State mounts](#state-mounts)). A compromised agent could
   modify whatever it is given. Note that
   opencode's data dir is not purely inert state: opencode downloads helper
@@ -326,6 +327,8 @@ Two options override it in either direction, on any verb:
 ```bash
 arbox --mount-claude bash                  # shell that can run claude
 arbox --mount-claude --mount-codex bash    # …or either of two
+arbox -m claude                            # all five agents mounted (sub-agent workflows)
+arbox -m --no-mount-opencode claude        # all agents except opencode
 arbox --no-mount-claude claude             # claude with throwaway state
 arbox --mount-grok run grok "summarize this diff"
 arbox --mount-wrangler bash                # shell that can deploy
@@ -337,6 +340,9 @@ arbox --mount-gh claude                    # claude that can open PRs and push
 `--mount-<name>` adds that state whatever the verb's default;
 `--no-mount-<name>` removes it, including on the tool's own verb. Both exist
 for all seven: `claude`, `codex`, `opencode`, `agy`, `grok`, `wrangler`, `gh`.
+`-m` / `--mount-agents` is a shortcut that mounts all five coding agents at
+once (never `wrangler` or `gh`), and any `--no-mount-<agent>` still subtracts
+from it.
 
 The consequence worth knowing: launching an agent from `arbox bash` without the
 matching flag gives you an *unauthenticated* agent that writes throwaway state
@@ -363,7 +369,7 @@ state mounts:
   `arbox gh` mounts gh's config dir (your GitHub login);
   `arbox graphify` mounts claude's state (graphify drives claude);
   bash, run, playwright and deno mount none of it.
-  override on any verb with --mount-<name> / --no-mount-<name>.
+  override on any verb with --mount-<name> / --no-mount-<name>, or -m / --mount-agents for all five agents.
   wrangler config: /home/jason/.config/.wrangler (bound only with `arbox wrangler` or --mount-wrangler)
   gh config: /home/jason/.config/gh (bound only with `arbox gh` or --mount-gh)
   (the mounts above list every agent's state — one launch mounts a subset.)

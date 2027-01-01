@@ -166,6 +166,15 @@ impl MountOverrides {
         bucket.push(name.to_string());
     }
 
+    /// Enable every coding agent's state mount (`-m` / `--mount-agents`).
+    /// Does not touch non-agent tools (`wrangler`, `gh`), and any explicit
+    /// `--no-mount-<agent>` still wins via `resolve`.
+    pub fn mount_all_agents(&mut self) {
+        for a in AGENTS {
+            self.set(a.name, true);
+        }
+    }
+
     /// The user's explicit choice for `name`, if they made one. `--no-mount`
     /// wins if somehow both were given, so the safe answer is the sticky one.
     fn resolve(&self, name: &str) -> Option<bool> {
@@ -2895,6 +2904,19 @@ mod tests {
             select(&["claude"], &[], &ov).agents,
             vec!["claude", "codex"]
         );
+
+        // -m / --mount-agents turns on every agent without pulling in tools,
+        // and --no-mount-<agent> still subtracts from it.
+        let mut ov = MountOverrides::default();
+        ov.mount_all_agents();
+        let sel = select(&[], &[], &ov);
+        assert_eq!(sel.agents, agent_names());
+        assert!(sel.tools.is_empty());
+
+        ov.set("opencode", false);
+        let sel = select(&["claude"], &[], &ov);
+        assert_eq!(sel.agents, vec!["claude", "codex", "agy", "grok"]);
+        assert!(sel.tools.is_empty());
     }
 
     #[test]
