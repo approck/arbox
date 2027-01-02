@@ -6,47 +6,47 @@
 # silently substituting a default.)
 #
 # arbox sandbox image. Built per-host (codename + uid) by `arbox update`.
+#
+# Multi-stage BuildKit layout:
+#   - `fetch-base` installs only curl/xz/unzip/libatomic1 so every independent
+#     toolchain stage (`stage-node`, `stage-uv`, `stage-deno`, `stage-bun`,
+#     `stage-gh`, and downstream `stage-playwright`, `stage-pnpm`,
+#     `stage-wrangler`) runs in parallel with the final stage's apt install.
+#   - BuildKit cache mounts (`--mount=type=cache`) retain apt `.deb`s, npm
+#     tarballs, and uv wheels across rebuilds without committing caches into
+#     the image layers.
+#   - In `final`, the ~700 MB `/opt/ms-playwright` copy sits above the
+#     smaller toolchain copies and the `AGENT_REFRESH` cache-bust barrier so
+#     bumping a tool or running `arbox update` leaves the browsers cached.
 
 ARG HOST_DISTRO_CODENAME
-FROM ubuntu:${HOST_DISTRO_CODENAME}
 
-ARG HOST_UID
-ARG HOST_GID
-ARG HOST_USER
-ARG HOST_HOME
-
-# BuildKit auto-injects TARGETARCH (e.g. amd64, arm64). We re-declare it so
-# subsequent RUN steps can reference it. Used to fetch the right node/uv/deno/
-# bun release tarball for the host architecture.
-ARG TARGETARCH
-
+# =============================================================================
+# Fetch base: minimal tools to download and unpack pinned toolchains.
+# =============================================================================
+FROM ubuntu:${HOST_DISTRO_CODENAME} AS fetch-base
+ARG HOST_DISTRO_CODENAME
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Apt, part 1 of 2: ONLY what the Playwright browser download below needs.
-# Everything else is a second apt layer underneath it, so adding a dev package
-# later re-runs that layer alone and leaves the ~700 MB of browsers cached.
-#   - ca-certificates + curl fetch the node tarball; xz-utils unpacks it.
-#   - libatomic1 because the node binary links libatomic.so.1 (since Node 26,
-#     on both x64 and arm64). Without it the first npm call below exits 127.
-#   - The lib* set is Chromium's and Firefox's shared-library closure. These
-#     are launch-time requirements, not download-time ones, so they could
-#     technically live below — they're here so the whole browser story is one
-#     contiguous block, at the cost of a re-download if the list ever changes.
-#     It rarely does; new browser versions ship their own bundled libraries.
-#     Fonts are launch-time too but deliberately NOT here: GUI windows share
-#     them and the list grows, so they live in apt part 2.
-RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl xz-utils libatomic1 \
-      libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libxkbcommon0 \
-      libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 \
-      libpango-1.0-0 libcairo2 libasound2t64 libatspi2.0-0 libxshmfence1 \
-    && rm -rf /var/lib/apt/lists/*
+# Ubuntu's base image ships /etc/apt/apt.conf.d/docker-clean, which deletes
+# .deb files after install. Removing it lets BuildKit's apt cache mount retain
+# downloaded packages across rebuilds.
+RUN rm -f /etc/apt/apt.conf.d/docker-clean \
+ && echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache
+RUN --mount=type=cache,id=apt-cache-${HOST_DISTRO_CODENAME},target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=apt-lists-${HOST_DISTRO_CODENAME},target=/var/lib/apt/lists,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl xz-utils unzip libatomic1
 
-# Node.js (LTS, pinned) — first of the downloaded toolchains, and ONLY because
-# Playwright's browser fetch below needs npm. Same versioned-tarball pattern as
-# uv/deno/bun further down: no `curl | sh` against a moving install script.
-# Override NODE_VERSION at build time to bump. 22.x or newer is required —
+# =============================================================================
+# Parallel toolchain stages
+# =============================================================================
+
+# Node.js (LTS, pinned). Same versioned-tarball pattern as uv/deno/bun: no
+# `curl | sh` against a moving install script. 22.x or newer is required —
 # @openai/codex's npm package rejects anything older.
+FROM fetch-base AS stage-node
+ARG TARGETARCH
 ARG NODE_VERSION=26.15.1
 RUN ARCH=$(case "${TARGETARCH}" in \
         amd64) echo x64 ;; \
@@ -54,106 +54,177 @@ RUN ARCH=$(case "${TARGETARCH}" in \
         *)     echo "" ;; \
     esac) \
  && [ -n "${ARCH}" ] || { echo "arbox: unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1; } \
+ && mkdir -p /out/usr/local \
  && curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${ARCH}.tar.xz" \
       -o /tmp/node.tar.xz \
- && tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 \
+ && tar -xJf /tmp/node.tar.xz -C /out/usr/local --strip-components=1 \
  && rm -f /tmp/node.tar.xz
 
-# Playwright (pinned) plus its bundled Chromium and Firefox baked into the
-# image at /opt/ms-playwright. WebKit deliberately skipped — its system
-# library list is larger and changes more often. Override PLAYWRIGHT_VERSION
-# at build time to bump.
-#
-# This is the single most expensive layer in the image (~700 MB of browser
-# downloads), so it sits as HIGH in the file as its dependencies allow: only
-# the browser-prerequisite apt layer and node (which supplies the npm that
-# fetches them) may precede it. Everything else — the main apt set, uv, deno,
-# bun, pnpm, wrangler, gh, graphify, rustup, the agents — goes BELOW, so
-# bumping or adding any of them leaves the browsers cached. Nothing new should
-# be inserted above this point without a hard dependency reason.
+# Shared Node runtime base for the npm-installed toolchain stages below so
+# playwright, pnpm, and wrangler all install in parallel.
+FROM fetch-base AS stage-node-env
+COPY --from=stage-node /out/usr/local/ /usr/local/
+
+# Playwright (pinned) plus its bundled Chromium and Firefox baked into
+# /opt/ms-playwright. WebKit deliberately skipped — its system library list is
+# larger and changes more often. Installing into --prefix /opt/playwright
+# isolates its files so COPY into /usr/local merges cleanly with Node.
+FROM stage-node-env AS stage-playwright
 ARG PLAYWRIGHT_VERSION=1.66.1
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
-RUN npm install -g \
+RUN --mount=type=cache,target=/root/.npm \
+    npm install -g --prefix /opt/playwright \
       "playwright@${PLAYWRIGHT_VERSION}" \
       "@playwright/test@${PLAYWRIGHT_VERSION}" \
- && playwright install chromium firefox \
+ && /opt/playwright/bin/playwright install chromium firefox \
  && chmod -R a+rX /opt/ms-playwright
 
-# Apt, part 2 of 2: everything that isn't a browser prerequisite, grouped by
-# purpose. This is the layer that churns, which is exactly why it lives below
-# the browser download.
+# pnpm, for repos whose lockfile is pnpm-lock.yaml. Installed as a plain
+# global npm package rather than through corepack: corepack downloads the
+# real package manager on first use and is no longer distributed with Node 25+.
+FROM stage-node-env AS stage-pnpm
+ARG PNPM_VERSION=12.31.0
+RUN --mount=type=cache,target=/root/.npm \
+    npm install -g --prefix /out "pnpm@${PNPM_VERSION}"
+
+# wrangler (Cloudflare Workers CLI). `wrangler dev` binds 8787 (worker) and
+# 9229 (inspector), and `wrangler login` binds 8976 for its OAuth callback —
+# all reachable from the host browser because arbox runs with `--network host`.
+# No Cloudflare credential is present except under `arbox wrangler` (or
+# `--mount-wrangler`).
+FROM stage-node-env AS stage-wrangler
+ARG WRANGLER_VERSION=4.177.0
+RUN --mount=type=cache,target=/root/.npm \
+    npm install -g --prefix /out "wrangler@${WRANGLER_VERSION}"
+
+# uv (Python package + project manager). Versioned tarball direct from GitHub
+# releases — no `curl | sh` against a moving install script.
+FROM fetch-base AS stage-uv
+ARG TARGETARCH
+ARG UV_VERSION=0.14.0
+RUN ARCH=$(case "${TARGETARCH}" in \
+        amd64) echo x86_64-unknown-linux-gnu ;; \
+        arm64) echo aarch64-unknown-linux-gnu ;; \
+        *)     echo "" ;; \
+    esac) \
+ && [ -n "${ARCH}" ] || { echo "arbox: unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1; } \
+ && curl -fsSL "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${ARCH}.tar.gz" \
+      -o /tmp/uv.tar.gz \
+ && tar -xzf /tmp/uv.tar.gz -C /tmp \
+ && install -d /out/usr/local/bin \
+ && install -m 0755 "/tmp/uv-${ARCH}/uv"  /out/usr/local/bin/uv \
+ && install -m 0755 "/tmp/uv-${ARCH}/uvx" /out/usr/local/bin/uvx \
+ && rm -rf /tmp/uv.tar.gz "/tmp/uv-${ARCH}"
+
+# deno (JS/TS runtime + script runner). Versioned binary from GitHub releases.
+FROM fetch-base AS stage-deno
+ARG TARGETARCH
+ARG DENO_VERSION=2.9.10
+RUN ARCH=$(case "${TARGETARCH}" in \
+        amd64) echo x86_64-unknown-linux-gnu ;; \
+        arm64) echo aarch64-unknown-linux-gnu ;; \
+        *)     echo "" ;; \
+    esac) \
+ && [ -n "${ARCH}" ] || { echo "arbox: unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1; } \
+ && curl -fsSL "https://github.com/denoland/deno/releases/download/v${DENO_VERSION}/deno-${ARCH}.zip" \
+      -o /tmp/deno.zip \
+ && unzip -q /tmp/deno.zip -d /tmp \
+ && install -d /out/usr/local/bin \
+ && install -m 0755 /tmp/deno /out/usr/local/bin/deno \
+ && rm -f /tmp/deno.zip /tmp/deno
+
+# bun (JS runtime + npm-compatible package manager, `bun install` / `bunx`).
+# NOTE: the plain linux-x64 build requires an AVX2-capable CPU; on older
+# hardware swap the asset name for `bun-linux-x64-baseline.zip`.
+FROM fetch-base AS stage-bun
+ARG TARGETARCH
+ARG BUN_VERSION=1.5.0
+RUN ARCH=$(case "${TARGETARCH}" in \
+        amd64) echo linux-x64 ;; \
+        arm64) echo linux-aarch64 ;; \
+        *)     echo "" ;; \
+    esac) \
+ && [ -n "${ARCH}" ] || { echo "arbox: unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1; } \
+ && curl -fsSL "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-${ARCH}.zip" \
+      -o /tmp/bun.zip \
+ && unzip -q /tmp/bun.zip -d /tmp \
+ && install -d /out/usr/local/bin \
+ && install -m 0755 "/tmp/bun-${ARCH}/bun" /out/usr/local/bin/bun \
+ && ln -s bun /out/usr/local/bin/bunx \
+ && rm -rf /tmp/bun.zip "/tmp/bun-${ARCH}"
+
+# gh (GitHub CLI). Versioned tarball from GitHub releases.
+# The /usr/bin/gh link is for `gh auth setup-git`: it writes an absolute path
+# (`!/usr/bin/gh auth git-credential` for apt-installed host gh) into
+# ~/.gitconfig, which is mounted in. Without the link HTTPS pushes fail with
+# `/usr/bin/gh: not found`.
+FROM fetch-base AS stage-gh
+ARG TARGETARCH
+ARG GH_VERSION=2.108.0
+RUN ARCH=$(case "${TARGETARCH}" in \
+        amd64) echo amd64 ;; \
+        arm64) echo arm64 ;; \
+        *)     echo "" ;; \
+    esac) \
+ && [ -n "${ARCH}" ] || { echo "arbox: unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1; } \
+ && curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${ARCH}.tar.gz" \
+      -o /tmp/gh.tar.gz \
+ && tar -xzf /tmp/gh.tar.gz -C /tmp \
+ && install -d /out/usr/local/bin \
+ && install -m 0755 "/tmp/gh_${GH_VERSION}_linux_${ARCH}/bin/gh" /out/usr/local/bin/gh \
+ && rm -rf /tmp/gh.tar.gz "/tmp/gh_${GH_VERSION}_linux_${ARCH}"
+
+# =============================================================================
+# Final image
+# =============================================================================
+FROM ubuntu:${HOST_DISTRO_CODENAME} AS final
+
+ARG HOST_DISTRO_CODENAME
+ARG HOST_UID
+ARG HOST_GID
+ARG HOST_USER
+ARG HOST_HOME
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# System packages, grouped by purpose. Because the Playwright browsers and all
+# pinned toolchains build in parallel stages above, this apt layer is completely
+# independent of NODE_VERSION / PLAYWRIGHT_VERSION bumps.
+#   - Base & Node/Playwright browser runtime closure: ca-certificates, curl,
+#     xz-utils, libatomic1 (Node 26+ links libatomic.so.1), and Chromium's and
+#     Firefox's shared-library closure.
 #   - C/C++ build drivers + linkers: build-essential pkg-config clang
-#     libclang-dev cmake mold ninja-build (clang+libclang-dev are required by
-#     bindgen-based crates; cmake/mold cover *-sys crates and faster linking;
-#     ninja is the generator meson and `cmake -G Ninja` builds expect), plus
-#     just for repos that keep their tasks in a justfile.
+#     libclang-dev cmake mold ninja-build, plus just.
 #   - System libraries most non-trivial Rust crates link against: openssl,
-#     sqlite, postgres, zlib, lzma.
-#   - protobuf-compiler for tonic/prost.
+#     sqlite, postgres, zlib, lzma, protobuf-compiler.
 #   - Database CLI clients: psql, redis-cli, mysql, sqlite3.
 #   - gdb, strace and lsof for debugging.
-#   - Embedded / serial userspace: libudev-dev (espflash and anything on
-#     serialport-rs link libudev to enumerate ports), dfu-util (ESP32-S2/S3
-#     DFU flashing), picocom (a serial terminal for when `espflash monitor`
-#     is the wrong shape). The device nodes themselves are NOT in the image —
-#     they come in at runtime, only under `arbox --serial`. The Xtensa/RISC-V
-#     Rust toolchains are host-side (`espup install` into ~/.rustup, mounted
-#     read-only) and espflash/ldproxy are `cargo install`ed into ~/.cargo/bin.
-#   - Audio userspace: sox (its `rec`/`play` front-ends are what claude's
-#     /voice records with) plus libsox-fmt-all for the pulse/alsa/format
-#     backends, alsa-utils + pulseaudio-utils to inspect devices
-#     (aplay -l, pactl info) when sound misbehaves, and libasound2-plugins
-#     for the ALSA -> PulseAudio bridge so ALSA-only callers still reach the
-#     host's sound server. libasound2-dev + libpulse-dev are the headers
-#     audio apps build against: cpal/rodio/kira (and so Bevy), alsa-sys,
-#     libpulse-binding, PortAudio wrappers all pkg-config `alsa` or
-#     `libpulse` and fail to link without them. The devices and socket
-#     themselves are NOT in the image — they come in at runtime, only under
-#     `arbox --audio` (or `--voice`, which implies it).
-#   - GUI userspace, for Wayland windows (the host socket is mounted by
-#     default; `--no-mount-wayland` withholds it):
-#     libwayland-cursor0 + libwayland-egl1 complete the winit runtime closure
-#     (libwayland-client0 and libxkbcommon0 are already here via wl-clipboard
-#     and Chromium); libdecor-0-0 draws SDL2/pygame title bars on GNOME, which
-#     has no server-side decorations; libegl1 + libgles2 + libgl1 +
-#     libgl1-mesa-dri are the GL path (eframe's glow backend, Slint) and carry
-#     llvmpipe; libvulkan1 + mesa-vulkan-drivers are the Vulkan path (wgpu,
-#     iced, Bevy) and carry lavapipe — so windows render with NO GPU
-#     passthrough, and `--gpu` is a speed-up, not a prerequisite;
-#     fontconfig because winit draws its own title bar text on GNOME;
-#     adwaita-icon-theme supplies the pointer cursor (invisible without a
-#     theme); libdbus-1-3 because Qt (PySide6/PyQt6 wheels) links it even on
-#     Wayland; libgtk-4-dev + libadwaita-1-dev so gtk-rs / relm4 / PyGObject
-#     projects build; libxkbcommon-x11-dev because crates that link
-#     libxkbcommon-x11 (keyboard handling in terminal emulators, for one)
-#     fail at link time without it, even when they only run on Wayland;
-#     mesa-utils + vulkan-tools (eglinfo, vulkaninfo) to see
-#     whether an app got hardware or software rendering. The compositor
-#     socket and /dev/dri are NOT in the image — they come in at runtime,
-#     the socket by default (`--no-mount-wayland` withholds), the render
-#     nodes only under `--gpu`. No X11 server libs: the X11
-#     socket is never mounted.
-#   - Fonts, shared by browser pages and GUI windows. They're read at render
-#     time, never by the browser download, so they sit here where adding one
-#     doesn't re-fetch the browsers. fonts-noto-core is the family fontconfig
-#     prefers for `sans-serif` (and so Chromium's `system-ui`); without it
-#     those resolve to whatever happens to be left. fonts-dejavu-core is the
-#     broad symbol fallback (arrows, check marks: a ✓ drew as an empty box
-#     with Liberation alone). fonts-liberation supplies metric-compatible
-#     Arial/Times/Courier, fonts-noto-color-emoji keeps emoji from turning
-#     into boxes, and fonts-roboto is there because web font stacks name
-#     Roboto ahead of the generic families. No explicit fc-cache: fontconfig's
-#     dpkg trigger rebuilds the cache when these install.
-#   - openssh-client so git over SSH works under `arbox --ssh-agent`, which
-#     binds the host's agent socket at runtime. No keys are in the image.
-#   - unzip is what the deno and bun installs below unpack their releases with.
-#   - The rest are agent ergonomics: shells, search tools, network tools
-#     (iproute2 for `ss`/`ip`, netcat, wget, rsync), file inspection (file,
-#     xxd, zstd, and poppler-utils so agents can read PDFs via pdftotext),
-#     git-delta for readable diffs, shfmt beside shellcheck, envsubst
-#     (gettext-base) and bc for shell scripts, wayland-clipboard for image
-#     paste, python + uv (later) for PEP-723 scripts.
-RUN apt-get update && apt-get install -y --no-install-recommends \
+#   - Embedded / serial userspace: libudev-dev, dfu-util, picocom. Device nodes
+#     come in at runtime only under `arbox --serial`.
+#   - Audio userspace: sox + libsox-fmt-all, alsa-utils, pulseaudio-utils,
+#     libasound2-plugins, libasound2-dev, libpulse-dev. Devices/socket come in
+#     at runtime only under `arbox --audio` / `--voice`.
+#   - GUI userspace for Wayland windows (default-on, `--no-mount-wayland`
+#     withholds): Wayland client libs, libdecor-0-0, Mesa GL + Vulkan including
+#     software rasterizers (llvmpipe/lavapipe), fontconfig, adwaita-icon-theme,
+#     libdbus-1-3, GTK 4 + libadwaita dev headers, libxkbcommon-x11-dev,
+#     mesa-utils, vulkan-tools. No X11 server libs.
+#   - Fonts shared by browser pages and GUI windows: Noto, DejaVu, Liberation,
+#     Noto Color Emoji, Roboto.
+#   - openssh-client for `arbox --ssh-agent` (no keys in the image).
+#   - Agent ergonomics: git, git-lfs, git-delta, vim, nano, less, sudo, jq,
+#     unzip, zip, zstd, file, xxd, poppler-utils, gettext-base, bc, ripgrep,
+#     fd-find, bat, tree, tmux, shellcheck, shfmt, network tools, wl-clipboard,
+#     python3.
+RUN rm -f /etc/apt/apt.conf.d/docker-clean \
+ && echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache
+RUN --mount=type=cache,id=apt-cache-${HOST_DISTRO_CODENAME},target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=apt-lists-${HOST_DISTRO_CODENAME},target=/var/lib/apt/lists,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl xz-utils libatomic1 \
+      libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libxkbcommon0 \
+      libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 \
+      libpango-1.0-0 libcairo2 libasound2t64 libatspi2.0-0 libxshmfence1 \
       build-essential pkg-config clang libclang-dev cmake mold ninja-build \
       just \
       libssl-dev libsqlite3-dev libpq-dev zlib1g-dev liblzma-dev \
@@ -177,22 +248,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       fonts-noto-color-emoji fonts-roboto \
       libgtk-4-dev libadwaita-1-dev libxkbcommon-x11-dev \
       mesa-utils vulkan-tools \
-      python3 python3-venv python3-pip \
-    && rm -rf /var/lib/apt/lists/*
+      python3 python3-venv python3-pip
 
 # Debian/Ubuntu rename `fd` -> `fdfind` and `bat` -> `batcat` to avoid name
 # collisions with other packages. Symlink them back to the names everyone
-# (and every agent) actually uses.
+# (and every agent) actually uses, and link `/usr/bin/gh` -> `/usr/local/bin/gh`
+# for `gh auth setup-git` credential helpers written into ~/.gitconfig.
 RUN ln -s /usr/bin/fdfind /usr/local/bin/fd \
- && ln -s /usr/bin/batcat /usr/local/bin/bat
+ && ln -s /usr/bin/batcat /usr/local/bin/bat \
+ && ln -s /usr/local/bin/gh /usr/bin/gh
 
 # Route ALSA's "default" device through PulseAudio, so callers that only speak
 # ALSA (aplay/arecord, chromium) reach the sound-server socket `arbox --audio`
 # mounts — the common case, since that socket needs no /dev/snd passthrough at
-# all. `fallback "sysdefault"` is what makes this safe to bake in
-# unconditionally: with no socket mounted (or `--audio` passing only /dev/snd)
-# the pulse connection fails and ALSA drops straight back to the real hardware,
-# rather than the config turning a hardware-only box mute.
+# all. `fallback "sysdefault"` keeps hardware-only boxes working too.
 RUN install -d /etc/alsa/conf.d \
  && printf '%s\n' \
       'pcm.!default {' \
@@ -205,43 +274,16 @@ RUN install -d /etc/alsa/conf.d \
       '}' \
     > /etc/alsa/conf.d/99-arbox-pulse.conf
 
-# uv (Python package + project manager). Versioned tarball direct from
-# GitHub releases — no `curl | sh` against a moving install script. Override
-# UV_VERSION at build time to bump. Pinned checksum is a known TODO.
-ARG UV_VERSION=0.14.0
-RUN ARCH=$(case "${TARGETARCH}" in \
-        amd64) echo x86_64-unknown-linux-gnu ;; \
-        arm64) echo aarch64-unknown-linux-gnu ;; \
-        *)     echo "" ;; \
-    esac) \
- && [ -n "${ARCH}" ] || { echo "arbox: unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1; } \
- && curl -fsSL "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${ARCH}.tar.gz" \
-      -o /tmp/uv.tar.gz \
- && tar -xzf /tmp/uv.tar.gz -C /tmp \
- && install -m 0755 "/tmp/uv-${ARCH}/uv"  /usr/local/bin/uv \
- && install -m 0755 "/tmp/uv-${ARCH}/uvx" /usr/local/bin/uvx \
- && rm -rf /tmp/uv.tar.gz "/tmp/uv-${ARCH}"
-
-# deno (JS/TS runtime + script runner). Same pattern: versioned binary from
-# GitHub releases. Override DENO_VERSION at build time to bump.
-ARG DENO_VERSION=2.9.10
-RUN ARCH=$(case "${TARGETARCH}" in \
-        amd64) echo x86_64-unknown-linux-gnu ;; \
-        arm64) echo aarch64-unknown-linux-gnu ;; \
-        *)     echo "" ;; \
-    esac) \
- && [ -n "${ARCH}" ] || { echo "arbox: unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1; } \
- && curl -fsSL "https://github.com/denoland/deno/releases/download/v${DENO_VERSION}/deno-${ARCH}.zip" \
-      -o /tmp/deno.zip \
- && unzip -q /tmp/deno.zip -d /tmp \
- && install -m 0755 /tmp/deno /usr/local/bin/deno \
- && rm -f /tmp/deno.zip /tmp/deno
+# Playwright browsers (~700 MB) sit above the smaller toolchains and the
+# `AGENT_REFRESH` barrier so bumping uv/deno/bun/pnpm/wrangler/gh/graphify or
+# running `arbox update` leaves this layer untouched.
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+COPY --from=stage-playwright /opt/ms-playwright /opt/ms-playwright
 
 # Rust toolchain: baked into the image for Windows/macOS hosts (BAKE_RUSTUP),
 # or mounted from the host for native Linux hosts, where this RUN is a cheap
-# no-op. Lives ABOVE the agent cache-bust barrier because the toolchain
-# download is expensive and must stay cached across `arbox update` runs — but
-# BELOW Playwright, so bumping the toolchain never re-fetches the browsers.
+# no-op. Lives ABOVE the agent cache-bust barrier so it stays cached across
+# `arbox update` runs.
 ARG WINDOWS_HOST=false
 ARG BAKE_RUSTUP=false
 ARG CARGO_HOME=/root/.cargo
@@ -253,140 +295,66 @@ RUN if [ "${BAKE_RUSTUP}" = "true" ]; then \
       chmod -R 777 "${CARGO_HOME}" "${RUSTUP_HOME}"; \
     fi
 
-# JS/TS package managers, the Cloudflare Workers CLI, and the GitHub CLI.
-# Deliberately placed BELOW the Playwright + rustup layers so adding or
-# bumping any of these never invalidates the browser download or a baked
-# toolchain, and ABOVE the agent cache-bust barrier so they stay pinned
-# instead of moving on every `arbox update`.
-
-# bun (JS runtime + npm-compatible package manager, `bun install` / `bunx`).
-# Same versioned-release pattern as uv/deno. NOTE: the plain linux-x64 build
-# requires an AVX2-capable CPU; on older hardware swap the asset name for
-# `bun-linux-x64-baseline.zip`.
-ARG BUN_VERSION=1.5.0
-RUN ARCH=$(case "${TARGETARCH}" in \
-        amd64) echo linux-x64 ;; \
-        arm64) echo linux-aarch64 ;; \
-        *)     echo "" ;; \
-    esac) \
- && [ -n "${ARCH}" ] || { echo "arbox: unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1; } \
- && curl -fsSL "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-${ARCH}.zip" \
-      -o /tmp/bun.zip \
- && unzip -q /tmp/bun.zip -d /tmp \
- && install -m 0755 "/tmp/bun-${ARCH}/bun" /usr/local/bin/bun \
- && ln -s /usr/local/bin/bun /usr/local/bin/bunx \
- && rm -rf /tmp/bun.zip "/tmp/bun-${ARCH}"
-
-# pnpm, for repos whose lockfile is pnpm-lock.yaml. Installed as a plain
-# global npm package rather than through corepack: corepack downloads the
-# real package manager on first use (a network fetch at runtime, into an
-# ephemeral container cache) and is no longer distributed with Node 25+.
-ARG PNPM_VERSION=12.31.0
-RUN npm install -g "pnpm@${PNPM_VERSION}"
-
-# wrangler (Cloudflare Workers CLI). `wrangler dev` binds 8787 (worker) and
-# 9229 (inspector), and `wrangler login` binds 8976 for its OAuth callback —
-# all reachable from the host browser because arbox runs with `--network
-# host` (on Windows/macOS that needs Docker Desktop's opt-in host networking).
-#
-# No Cloudflare credential is present except under `arbox wrangler`, the verb
-# that runs this binary and mounts the config dir wrangler caches its OAuth
-# token in (see `wrangler_config_source` in src/launch.rs). Every other verb
-# leaves it out, which costs nothing: `wrangler dev` runs the Worker locally in
-# workerd with KV, R2, D1, Durable Objects and Queues simulated on the machine,
-# so Workers are developed and tested without a deploy-capable token at all.
-# Note also that the image has no browser and no xdg-open, so an interactive
-# login in here wants `wrangler login --device` (or `--browser false`).
-# (the Wayland socket puts a display in reach, but still no browser binary.)
-ARG WRANGLER_VERSION=4.177.0
-RUN npm install -g "wrangler@${WRANGLER_VERSION}"
-
-# gh (GitHub CLI). Versioned tarball from GitHub releases, same pattern as
-# uv/deno/bun. Override GH_VERSION at build time to bump.
-#
-# No GitHub credential is present except under `arbox gh`, the verb that runs
-# this binary and mounts the config dir gh stores its token in (hosts.yml —
-# see the `TOOLS` table in src/launch.rs). Every other verb leaves it out. gh
-# has no keyring in here, so `arbox gh auth login` falls back to the file,
-# which is exactly what makes the mount persist it. With the config mounted,
-# a host ~/.gitconfig that names `gh auth git-credential` as the credential
-# helper makes `git push` over HTTPS work inside the box too.
-#
-# The /usr/bin/gh link is for that helper: `gh auth setup-git` writes it into
-# ~/.gitconfig as an absolute path to the gh that ran it, `!/usr/bin/gh auth
-# git-credential` for an apt-installed host gh, and that gitconfig is mounted
-# in. Without the link every HTTPS push fails with `/usr/bin/gh: not found`.
-ARG GH_VERSION=2.108.0
-RUN ARCH=$(case "${TARGETARCH}" in \
-        amd64) echo amd64 ;; \
-        arm64) echo arm64 ;; \
-        *)     echo "" ;; \
-    esac) \
- && [ -n "${ARCH}" ] || { echo "arbox: unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1; } \
- && curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${ARCH}.tar.gz" \
-      -o /tmp/gh.tar.gz \
- && tar -xzf /tmp/gh.tar.gz -C /tmp \
- && install -m 0755 "/tmp/gh_${GH_VERSION}_linux_${ARCH}/bin/gh" /usr/local/bin/gh \
- && ln -s /usr/local/bin/gh /usr/bin/gh \
- && rm -rf /tmp/gh.tar.gz "/tmp/gh_${GH_VERSION}_linux_${ARCH}"
+# Copy the pinned toolchains built in parallel above.
+COPY --from=stage-node /out/usr/local/ /usr/local/
+COPY --from=stage-playwright /opt/playwright/ /usr/local/
+COPY --from=stage-uv /out/usr/local/bin/ /usr/local/bin/
+COPY --from=stage-deno /out/usr/local/bin/ /usr/local/bin/
+COPY --from=stage-bun /out/usr/local/bin/ /usr/local/bin/
+COPY --from=stage-pnpm /out/ /usr/local/
+COPY --from=stage-wrangler /out/ /usr/local/
+COPY --from=stage-gh /out/usr/local/bin/ /usr/local/bin/
 
 # graphify (code -> knowledge graph, plus a Claude Code skill that queries
 # it), pinned from PyPI, where the package is `graphifyy`. Installed as a uv
-# tool with every uv dir outside /root: the venv in /opt/uv-tools and the
-# entry point in /usr/local/bin, so the mirrored host user can read and run
-# both. UV_PYTHON_INSTALL_DIR only matters if the host codename's python3
-# falls outside graphifyy's supported range and uv fetches its own
-# interpreter. The venv's shebang points at that interpreter, so it must not
-# land under /root either. Every dependency ships wheels for amd64 and arm64,
-# so no compiler runs here. `arbox graphify` mounts Claude's state, because
-# graphify drives claude (see `run_graphify` in src/launch.rs).
+# tool with every uv dir outside /root so the mirrored host user can read and
+# run both the venv and entry point. Runs in `final` so the venv links against
+# this exact python3.
 ARG GRAPHIFY_VERSION=0.9.140
-RUN UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/usr/local/bin \
+RUN --mount=type=cache,target=/root/.cache/uv \
+    UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/usr/local/bin \
     UV_PYTHON_INSTALL_DIR=/opt/uv-python \
-    uv tool install --no-cache "graphifyy==${GRAPHIFY_VERSION}"
+    uv tool install "graphifyy==${GRAPHIFY_VERSION}"
 
 # Cache-bust barrier for the five agent layers below. `arbox update` passes a
 # fresh value here (a unix timestamp) as a --build-arg, which invalidates this
 # layer and therefore every layer after it — the claude/codex/opencode/agy/grok
 # installs re-run and pull their latest published versions, while every
-# expensive layer ABOVE this point (apt, node, the ~700 MB Playwright browser
-# downloads, uv, deno, bun/pnpm/wrangler/gh, graphify, the baked rustup toolchain on
-# Windows/macOS) stays cached. The default 0 keeps ordinary cached builds (the auto-bootstrap on
-# first launch, `arbox update --force`'s --no-cache pass) unaffected: the
-# agents only move when you run `arbox update`. This barrier MUST stay below
-# the last expensive layer and above the first agent install.
+# expensive layer ABOVE this point stays cached. The default 0 keeps ordinary
+# cached builds unaffected: the agents only move when you run `arbox update`.
+# This barrier MUST stay below the last expensive layer and above the first
+# agent install.
 ARG AGENT_REFRESH=0
 RUN echo "arbox agent refresh token: ${AGENT_REFRESH}" >/dev/null
 
-# All five coding agents baked into the image. Each agent's host config dir
-# (~/.claude + ~/.claude.json, ~/.codex, ~/.config/opencode +
-# ~/.local/share/opencode, ~/.gemini + ~/.config/antigravity, ~/.grok) is
-# bind-mounted by that agent's OWN verb and no other, so credentials and
-# history persist across container invocations without any agent seeing
-# another's (see `select` in src/launch.rs). The BINARIES live in the image —
-# no host install needed, and the host's ~/.local/bin shadow is no longer
-# relied on for agent launches.
+# Coding agents — baked into /usr/local/bin inside the image, NOT mounted from
+# the host. Only each agent's state directory (~/.claude + ~/.claude.json,
+# ~/.codex, ~/.config/opencode + ~/.local/share/opencode, ~/.gemini +
+# ~/.config/antigravity, ~/.grok) is bind-mounted at runtime.
 #
+# All five stay at latest on purpose so `arbox update` always pulls the
+# newest published release.
+
 # claude + codex + opencode via npm (official distribution channels; the
 # @opencode/cli package is OpenCode v2 and resolves the right platform binary
 # through its optionalDependencies). agy and grok via their respective
 # install.sh scripts, run with a staged HOME so their self-update / download
 # caches don't pollute /root.
 ARG CLAUDE_CODE_VERSION=latest
-RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+RUN --mount=type=cache,target=/root/.npm \
+    npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
 
 ARG CODEX_VERSION=latest
-RUN npm install -g "@openai/codex@${CODEX_VERSION}"
+RUN --mount=type=cache,target=/root/.npm \
+    npm install -g "@openai/codex@${CODEX_VERSION}"
 
 ARG OPENCODE_VERSION=latest
-RUN npm install -g "@opencode/cli@${OPENCODE_VERSION}"
+RUN --mount=type=cache,target=/root/.npm \
+    npm install -g "@opencode/cli@${OPENCODE_VERSION}"
 
 # Antigravity CLI (`agy`). The install.sh accepts `--dir` for a custom
 # install location; we stage the script's transient files under a temp HOME
-# and drop the binary at /usr/local/bin/agy. The script's trailing
-# `agy install` step (which configures shell rc files for an interactive
-# user) is harmless here — it writes into the staged HOME, which is then
-# deleted.
+# and drop the binary at /usr/local/bin/agy.
 RUN HOME=/tmp/agy-stage mkdir -p /tmp/agy-stage \
  && curl -fsSL https://antigravity.google/cli/install.sh -o /tmp/agy-install.sh \
  && HOME=/tmp/agy-stage bash /tmp/agy-install.sh --dir /usr/local/bin \
@@ -394,19 +362,9 @@ RUN HOME=/tmp/agy-stage mkdir -p /tmp/agy-stage \
 
 # Grok Build CLI (`grok`). Grok Build 2.x ships only through the unified
 # installer; the old https://x.ai/cli/install.sh still resolves the 1.x
-# stable channel. The unified install.sh installs nothing outside $HOME: it
-# keeps the binary as $GROK_HOME/downloads/agent-host-<version>-<platform>
-# (GROK_HOME defaults to $HOME/.grok), links $GROK_HOME/bin/agent-host at it
-# and bin/grok + bin/agent at that, and links the same three names into
-# ~/.local/bin. The binary can't stay in that layout: the staged HOME is
-# deleted below, and at runtime ~/.grok is the host's bind mount, which would
-# hide anything baked there. So we resolve the link chain and install the
-# real file as a root-owned /usr/local/bin/grok, which an in-container
-# `grok update` (run as the host uid) cannot replace, keeping `arbox update`
-# the only way the baked version moves. The `agent` alias goes away with
-# the staged HOME (we only expose `grok` as an arbox verb). The installer's
-# runtime unpack and compile-cache warm also land in the staged HOME and are
-# discarded; the binary redoes them on its first launch.
+# stable channel. We resolve the link chain and install the real file as a
+# root-owned /usr/local/bin/grok so an in-container `grok update` cannot
+# replace it and `arbox update` stays the only way the baked version moves.
 RUN mkdir -p /tmp/grok-stage \
  && curl -fsSL https://x.ai/cli/unified/install.sh -o /tmp/grok-install.sh \
  && HOME=/tmp/grok-stage bash /tmp/grok-install.sh \
@@ -417,13 +375,7 @@ RUN mkdir -p /tmp/grok-stage \
 # Most ubuntu:<codename> base images ship a default user at uid 1000;
 # rename that entry instead of failing on conflict. Renaming by GID/UID also
 # covers macOS hosts, whose default uid/gid (501/20) collide with the base
-# image's own `ubuntu` user and `dialout` group. Two collisions to handle,
-# not one: the entry AT the host's gid/uid may need renaming to HOST_USER,
-# AND some unrelated entry may already own the name HOST_USER wants (e.g. a
-# host user literally named "staff" colliding with the base image's own
-# `staff` group at a different gid) — group/usermod -n|-l would abort the
-# build with "already exists" in that case, so rename any such entry out of
-# the way first.
+# image's own `ubuntu` user and `dialout` group.
 # Skipped for windows (no matching host user exists to mirror).
 RUN if [ "${WINDOWS_HOST}" = "false" ]; then \
       if getent group ${HOST_USER} >/dev/null \
@@ -450,19 +402,9 @@ RUN if [ "${WINDOWS_HOST}" = "false" ]; then \
     fi
 
 # Pre-create HOME and the standard XDG dirs, user-owned, on EVERY platform
-# (containers run as --user ${HOST_UID}:${HOST_GID} regardless of host OS).
-# Two distinct reasons:
-#   1. Mount parents: when a bind-mount destination's parent dirs are
-#      missing, the Docker daemon creates them ROOT-owned. ~/.config and
-#      ~/.local + ~/.local/share are parents of the opencode/antigravity
-#      state mounts — keep this list covering the parents of every nested
-#      path in AGENTS (src/launch.rs). On Windows even ${HOST_HOME} itself
-#      doesn't exist yet (the user-mirror RUN above is skipped there).
-#   2. Runtime writes: agents write sibling XDG paths that are never mounted
-#      (opencode puts TUI state in ~/.local/state and caches in ~/.cache);
-#      those writes EACCES if the dirs come up root-owned.
-# On Linux, useradd -m already created ${HOST_HOME}; install -d then merely
-# re-asserts ownership on it and adds the XDG dirs.
+# (containers run as --user ${HOST_UID}:${HOST_GID} regardless of host OS), so
+# missing bind-mount parents aren't created root-owned by Docker and unmounted
+# sibling XDG dirs (~/.local/state, ~/.cache) remain writable.
 RUN install -d -o ${HOST_UID} -g ${HOST_GID} \
       ${HOST_HOME} \
       ${HOST_HOME}/.config \
@@ -472,25 +414,10 @@ RUN install -d -o ${HOST_UID} -g ${HOST_GID} \
       ${HOST_HOME}/.local/state
 
 # Set up PATH: include both container-installed (Windows/macOS) and
-# host-mounted (Linux) paths.
-# Ordering matters: /usr/local/bin (where the baked-in claude/codex/opencode/
-# agy/grok/playwright/node/uv/deno live) MUST come before ${HOST_HOME}/.local/bin,
-# which is bind-mounted read-only from the host at runtime. If ~/.local/bin
-# were first (as it once was), a stale host install like
-# ~/.local/bin/claude -> ~/.local/share/claude/versions/X would shadow the
-# freshly-baked binary, making `arbox update` look like a no-op. ~/.cargo/bin
-# stays first so the host's rustup shims win (no agent collides with those).
-# Windows/macOS: /usr/local/cargo/bin is used (set via CARGO_HOME above, see
-# BAKE_RUSTUP). Linux: host's ${HOST_HOME}/.cargo/bin is mounted and used.
-#
-# /root/.cargo/bin is deliberately absent, and must not be re-added. Nothing
-# ever installs there — image::build_with_args always passes an explicit
-# CARGO_HOME (/usr/local/cargo when baking, ${HOST_HOME}/.cargo otherwise),
-# both of which are already listed — while /root stays mode 0700 and the
-# container runs as the host uid. An unreadable directory on PATH is not
-# inert: POSIX execvp records EACCES when it can't traverse a PATH element
-# and reports that instead of ENOENT once the search comes up empty, so any
-# missing command surfaces as a permission error rather than "not found".
+# host-mounted (Linux) paths. /usr/local/bin MUST precede ~/.local/bin so
+# baked agents win over any host-installed copies, while ~/.cargo/bin stays
+# first for rustup shims. /root/.cargo/bin is deliberately absent (/root is
+# mode 0700).
 ENV PATH=/usr/local/cargo/bin:${HOST_HOME}/.cargo/bin:/usr/local/bin:${HOST_HOME}/.local/bin:/usr/bin:/bin
 
 # Marker so the host-side `arbox` binary refuses to run inside its own
@@ -499,41 +426,22 @@ ENV ARBOX_INSIDE=1
 
 # Stop Claude Code's background autoupdater AND its install-integrity checks
 # inside the sandbox. The agents are baked into the image and bumped with
-# `arbox update` — they are not self-managed in here, so neither
-# `claude update`/`claude install` nor the startup install check apply.
-#
-# DISABLE_INSTALLATION_CHECKS specifically silences the recurring
-#   "claude command at ~/.local/bin/claude missing or broken —
-#    run claude install to repair"
-# warning. The host's shared ~/.claude.json carries `installMethod: native`
-# (on the host, claude was installed at ~/.local/bin), but the container runs
-# the npm-baked /usr/local/bin/claude and deliberately does NOT mount the
-# host's ~/.local/bin — so claude's native-install check would otherwise fire
-# on every launch. (Confirmed against the 2.x binary: the check function
-# early-returns when this env var is truthy.)
+# `arbox update`.
 ENV DISABLE_AUTOUPDATER=1
 ENV DISABLE_INSTALLATION_CHECKS=1
 
-# Bypass mode still asks before an `rm` it judges dangerous (a critical path,
-# a mounted drive path). Unanswered, that
-# prompt times out into a denial and claude stops to ask how to go on, which
-# leaves an unattended box idle until morning. The container and its mount
-# list are the sandbox, so the prompt is off. Claude reads this only from its
-# launch environment, not from a settings `env` block, hence ENV here; the
-# other prompts bypass mode keeps are refused via `arbox claude`'s injected
-# `--settings` (src/launch.rs, CLAUDE_SETTINGS).
+# Bypass mode still asks before an `rm` it judges dangerous. The container and
+# its mount list are the sandbox, so the prompt is off.
 ENV CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS=1
 
 # Same posture for opencode: its version is baked into the image and bumped
-# via `arbox update`, so its self-updater must not run in here. Equivalent to
-# `autoupdate: false` in opencode.json, but as an env var it doesn't touch
-# the user's mounted config.
+# via `arbox update`, so its self-updater must not run in here.
 ENV OPENCODE_DISABLE_AUTOUPDATE=true
 
 # Codex's native Wayland clipboard backend needs data-control protocols that
 # GNOME does not expose. The wrapper proxies Codex's pty and uses the existing
-# wl-paste tool for interactive image/text paste. Keep this below the agent installs so
-# wrapper-only edits reuse all downloaded tools and agents.
+# wl-paste tool for interactive image/text paste. Keep this below the agent
+# installs so wrapper-only edits reuse all downloaded tools and agents.
 COPY codex-wayland.py /usr/local/libexec/arbox-codex.py
 
 USER ${HOST_USER}

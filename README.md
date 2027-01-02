@@ -1034,19 +1034,20 @@ Files created inside the container will appear to be owned by UID/GID 1000 in th
    (`arbox:<codename>-uid<uid>-<hash>`). When either file changes, the tag
    changes, so missing-image detection automatically triggers a rebuild on
    the next launch.
-4. The Dockerfile starts from `ubuntu:<host-codename>` and is ordered around
-   its one genuinely expensive layer, the ~700 MB Playwright browser
-   download. Only that layer's hard prerequisites precede it: an apt layer
-   holding the browsers' shared libraries, then pinned Node. The
-   main apt set (build tools, database clients, serial, audio and Wayland/
-   Mesa GUI userspace, fonts, agent ergonomics) and
-   the pinned uv, deno, bun, pnpm, wrangler, gh, and graphify installs all
-   come after (architecture chosen from BuildKit's
-   `TARGETARCH`), so adding a package or bumping a tool leaves the browsers
-   cached. Below that it bakes in the coding agents, mirrors the host
-   user/group, and orders `PATH` so `/usr/local/bin` (the baked agents) wins
-   over the host-mounted `~/.local/bin` — while `~/.cargo/bin` stays first
-   for the rustup shims.
+4. The Dockerfile starts from `ubuntu:<host-codename>` and uses a multi-stage
+   BuildKit layout with `--mount=type=cache` for apt, npm, and uv. Pinned
+   toolchains (Node, Playwright + ~700 MB Chromium/Firefox browsers, uv, deno,
+   bun, pnpm, wrangler, gh — architecture chosen from BuildKit's `TARGETARCH`)
+   build in parallel stages alongside the final stage's apt install (browser
+   shared libs, build tools, database clients, serial, audio and Wayland/Mesa
+   GUI userspace, fonts, agent ergonomics), so bumping Node or Playwright never
+   invalidates the apt layer and bumping any single tool only rebuilds its own
+   stage. In the final stage, `/opt/ms-playwright` sits above the smaller
+   toolchain copies, graphify, and the `AGENT_REFRESH` cache-bust barrier so
+   tool bumps and `arbox update` leave the browsers cached. Below that it bakes
+   in the coding agents, mirrors the host user/group, and orders `PATH` so
+   `/usr/local/bin` (the baked agents) wins over the host-mounted
+   `~/.local/bin` — while `~/.cargo/bin` stays first for the rustup shims.
 5. `launch::mount_specs()` builds the explicit bind-mount list for the
    workspace, git worktree metadata, Rust toolchain, the wrangler and gh
    config dirs and the state dirs `launch::select()` resolved for this verb —
