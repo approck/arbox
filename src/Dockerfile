@@ -340,7 +340,7 @@ RUN ARCH=$(case "${TARGETARCH}" in \
 # land under /root either. Every dependency ships wheels for amd64 and arm64,
 # so no compiler runs here. `arbox graphify` mounts Claude's state, because
 # graphify drives claude (see `run_graphify` in src/launch.rs).
-ARG GRAPHIFY_VERSION=0.9.139
+ARG GRAPHIFY_VERSION=0.9.140
 RUN UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/usr/local/bin \
     UV_PYTHON_INSTALL_DIR=/opt/uv-python \
     uv tool install --no-cache "graphifyy==${GRAPHIFY_VERSION}"
