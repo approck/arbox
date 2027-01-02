@@ -215,15 +215,16 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Run the OpenCode (`opencode`) TUI.
+    /// Run the OpenCode v2 (`opencode`) TUI (`--auto` injected for the TUI and `run`).
     ///
-    /// The binary is baked into the image; ~/.config/opencode (config,
-    /// themes, agents) and ~/.local/share/opencode (auth.json, sessions)
-    /// mount from the host. No approval-bypass flag exists or is needed —
-    /// opencode defaults to permissive permissions. Host-local providers
-    /// (e.g. Ollama on localhost:11434) work on Linux via host networking;
-    /// on Windows, Docker Desktop reaches them only with its opt-in
-    /// host-networking feature enabled. Everything after `opencode` is
+    /// The binary (`@opencode/cli`) is baked into the image; ~/.config/opencode
+    /// (config, themes, agents) and ~/.local/share/opencode (auth.json,
+    /// sessions) mount from the host. `--auto` auto-approves permissions that
+    /// are not explicitly denied in your opencode config; non-TUI subcommands
+    /// like `auth login` and `models` are forwarded verbatim. Host-local
+    /// providers (e.g. Ollama on localhost:11434) work on Linux via host
+    /// networking; on Windows, Docker Desktop reaches them only with its
+    /// opt-in host-networking feature enabled. Everything after `opencode` is
     /// forwarded verbatim.
     #[command(disable_help_flag = true)]
     Opencode {

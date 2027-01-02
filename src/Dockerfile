@@ -368,10 +368,10 @@ RUN echo "arbox agent refresh token: ${AGENT_REFRESH}" >/dev/null
 # relied on for agent launches.
 #
 # claude + codex + opencode via npm (official distribution channels; the
-# opencode-ai package resolves the right platform binary through its
-# optionalDependencies). agy and grok via their respective install.sh
-# scripts, run with a staged HOME so their self-update / download caches
-# don't pollute /root.
+# @opencode/cli package is OpenCode v2 and resolves the right platform binary
+# through its optionalDependencies). agy and grok via their respective
+# install.sh scripts, run with a staged HOME so their self-update / download
+# caches don't pollute /root.
 ARG CLAUDE_CODE_VERSION=latest
 RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
 
@@ -379,7 +379,7 @@ ARG CODEX_VERSION=latest
 RUN npm install -g "@openai/codex@${CODEX_VERSION}"
 
 ARG OPENCODE_VERSION=latest
-RUN npm install -g "opencode-ai@${OPENCODE_VERSION}"
+RUN npm install -g "@opencode/cli@${OPENCODE_VERSION}"
 
 # Antigravity CLI (`agy`). The install.sh accepts `--dir` for a custom
 # install location; we stage the script's transient files under a temp HOME

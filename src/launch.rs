@@ -798,18 +798,81 @@ pub fn run_codex(extra: Vec<String>, opts: Opts) -> Result<ExitCode> {
     )
 }
 
+/// Subcommands of OpenCode v2 (`@opencode/cli`) that do NOT accept `--auto`.
+/// Only the root TUI (`opencode`) and `opencode run` accept `--auto` (with
+/// hidden aliases `--yolo` / `--dangerously-skip-permissions`). Injecting
+/// `--auto` ahead of `auth login`, `models`, `--help`, etc. would be rejected
+/// or misparsed by those subcommands.
+const OPENCODE_NON_AUTO_SUBCOMMANDS: &[&str] = &[
+    "acp",
+    "api",
+    "auth",
+    "debug",
+    "login",
+    "machine",
+    "mcp",
+    "mini",
+    "models",
+    "pair",
+    "plugin",
+    "reload",
+    "serve",
+    "service",
+    "session",
+    "stats",
+    "uninstall",
+    "update",
+    "upgrade",
+];
+
+/// Inject `--auto` for OpenCode v2's root TUI and `opencode run`, so the
+/// sandboxed agent auto-approves permissions that aren't explicitly denied.
+/// Leaves non-TUI subcommands (`auth`, `models`, …) and `--help`/`--version`
+/// untouched.
+fn opencode_args(mut extra: Vec<String>) -> Vec<String> {
+    let has_bypass_or_help = |slice: &[String]| {
+        slice.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "--auto"
+                    | "--yolo"
+                    | "--dangerously-skip-permissions"
+                    | "--help"
+                    | "-h"
+                    | "--version"
+                    | "-v"
+            )
+        })
+    };
+    match extra.first().map(String::as_str) {
+        Some("run") => {
+            if !has_bypass_or_help(&extra[1..]) {
+                extra.insert(1, "--auto".to_string());
+            }
+            extra
+        }
+        Some(first) if OPENCODE_NON_AUTO_SUBCOMMANDS.contains(&first) => extra,
+        _ => {
+            if !has_bypass_or_help(&extra) {
+                extra.insert(0, "--auto".to_string());
+            }
+            extra
+        }
+    }
+}
+
 pub fn run_opencode(extra: Vec<String>, opts: Opts) -> Result<ExitCode> {
-    // opencode has no approval-bypass flag to inject — its default permission
-    // posture is already permissive, and tightening it lives in the user's
-    // mounted ~/.config/opencode/opencode.json. Auth is file-based
-    // (~/.local/share/opencode/auth.json), no keyring needed, so `opencode
-    // auth login` inside the box persists via the state mount. Local
+    // OpenCode v2 (`@opencode/cli`) defaults unmatched permissions to `ask`, so
+    // inject `--auto` on the TUI and `opencode run` (auto-approves everything
+    // not explicitly denied in ~/.config/opencode/opencode.jsonc). Auth is
+    // file-based (~/.local/share/opencode/auth.json), no keyring needed, so
+    // `arbox opencode auth login` persists via the state mount. Local
     // providers on the host (e.g. Ollama on localhost:11434) are reachable
     // on Linux, where --network host is the real host network; on Windows
     // and macOS, Docker Desktop only honors --network host with its opt-in
     // host-networking feature enabled — off by default, so localhost inside
     // the container resolves to the Docker Desktop VM instead of the host.
-    run_agent("opencode", &[], extra, opts)
+    run_agent("opencode", &[], opencode_args(extra), opts)
 }
 
 /// The flags `arbox agy` puts ahead of the user's trailing args.
@@ -2741,6 +2804,64 @@ mod tests {
                 "-p",
                 "a prompt",
             ]
+        );
+    }
+
+    #[test]
+    fn opencode_injects_auto_for_tui_and_run_only() {
+        assert_eq!(
+            agent_argv("opencode", &[], opencode_args(vec![]), true),
+            vec!["opencode", "--auto"]
+        );
+        assert_eq!(
+            agent_argv("opencode", &[], opencode_args(vec!["-c".into()]), true),
+            vec!["opencode", "--auto", "-c"]
+        );
+        assert_eq!(
+            agent_argv(
+                "opencode",
+                &[],
+                opencode_args(vec!["run".into(), "fix tests".into()]),
+                true
+            ),
+            vec!["opencode", "run", "--auto", "fix tests"]
+        );
+        // Existing bypass or help flags are not duplicated or overridden.
+        assert_eq!(
+            agent_argv(
+                "opencode",
+                &[],
+                opencode_args(vec!["run".into(), "--yolo".into(), "hi".into()]),
+                true
+            ),
+            vec!["opencode", "run", "--yolo", "hi"]
+        );
+        assert_eq!(
+            agent_argv("opencode", &[], opencode_args(vec!["--help".into()]), true),
+            vec!["opencode", "--help"]
+        );
+        assert_eq!(
+            agent_argv(
+                "opencode",
+                &[],
+                opencode_args(vec!["run".into(), "--help".into()]),
+                true
+            ),
+            vec!["opencode", "run", "--help"]
+        );
+        // Non-TUI subcommands do not accept `--auto`.
+        assert_eq!(
+            agent_argv(
+                "opencode",
+                &[],
+                opencode_args(vec!["auth".into(), "login".into()]),
+                true
+            ),
+            vec!["opencode", "auth", "login"]
+        );
+        assert_eq!(
+            agent_argv("opencode", &[], opencode_args(vec!["models".into()]), true),
+            vec!["opencode", "models"]
         );
     }
 
