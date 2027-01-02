@@ -6,7 +6,6 @@ description = "Docker-based agent sandbox: a skinny chroot of the host for runni
 authors = ["Jason Garber <jgarber@appcove.com>"]
 license = "Apache-2.0"
 repository = "https://github.com/approck/arbox"
-homepage = "https://github.com/approck/arbox"
 readme = "README.md"
 keywords = ["docker", "sandbox", "container", "claude", "codex"]
 categories = ["command-line-utilities", "development-tools"]
